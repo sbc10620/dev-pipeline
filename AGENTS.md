@@ -67,11 +67,19 @@ python3 agents/dev-pipeline-tools/driver.py review-plan --plan plan.md --config 
 # role like the pre-5.0.0 spec_author); reconfigure afterwards with --update-config
 python3 agents/dev-pipeline-tools/driver.py migrate-config --config <project>/.dev-pipeline/dev-pipeline.config.json
 
-# (TDD) deterministically check a role only touched files it is allowed to
+# (TDD) deterministically check a role only touched files it is allowed to. Prefer
+# --changed-file <path> (one path per line, e.g. `git diff --name-only ... > path`)
+# over --changed for a multi-path list — piping a delta through a shell variable
+# and re-expanding it unquoted is shell-dialect-dependent (bash and zsh disagree
+# on whether that word-splits) and a real incident collapsed one into a single
+# corrupted manifest line this way (7.4.0); a redirect-to-file never has that risk.
 python3 agents/dev-pipeline-tools/driver.py check-boundary --run <run_dir> --role implementation --changed src/a.py tests/t.py
+python3 agents/dev-pipeline-tools/driver.py check-boundary --run <run_dir> --role implementation --changed-file <path>
 
-# Accumulate pipeline-produced files into the commit/review manifest (dedup, excludes .dev-pipeline/)
+# Accumulate pipeline-produced files into the commit/review manifest (dedup, excludes
+# .dev-pipeline/); same --changed-file guidance as check-boundary above
 python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed src/a.py src/b.py
+python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed-file <path>
 
 # Print version
 python3 agents/dev-pipeline-tools/driver.py --version
@@ -177,6 +185,8 @@ Every **headless** LLM role (`test_implementor`, `implementor`, `tester`, `revie
 ### Change manifest (commit/review scope)
 
 Each authoring state (`test_implementation`, `implementation`) computes its agent's delta `work_root`-relative (`git -C <work_root> diff --name-only --relative` + `ls-files --others`) and passes it to `driver record-changes`, which appends it (deduped, `.dev-pipeline/` excluded) to `<run_dir>/changed-manifest.txt`. `work_root` is `project_root` unless `--worktree` was used (see "Worktree isolation" below), in which case it's the isolated checkout — the manifest, commit, and review diff all operate there, never against `project_root`'s own working tree. The `done` commit stages **only** manifest paths (`git add -A -- <path>`, so deletions commit too) instead of `git add -A`; the `review` diff scopes to the same set. This keeps untracked junk *not produced by the authoring agents themselves* out of both without per-run `.gitignore` upkeep — build/test caches are generated in the separate `test` state (after the delta snapshot, before the next baseline), so they are absorbed and excluded; an artifact an authoring agent writes during its own turn would still be recorded. If the manifest is absent (run started by an older driver), `done` falls back to `git add -A` and warns. Note: a codex reviewer (if you configure one) discovers changes from the working tree itself (at `work_root`) and is **not** constrained by the manifest. Note also (since 2.3.0): the implementor build-checks its code, so its delta can include build artifacts — gitignored ones are excluded by `--exclude-standard`, but keep build output gitignored and outside `test_paths` so it neither pollutes the commit nor trips the boundary check.
+
+**Passing the delta to `check-boundary`/`record-changes` (7.4.0).** `--changed-file <path>` (one path per line) is preferred over `--changed <path1> <path2> ...` for anything but a handful of literal paths — the state files write the delta straight to a file (`git diff --name-only ... > path`, no shell variable involved) instead of interpolating it into `--changed`. This exists because a shell variable holding a multi-line delta, re-expanded unquoted, word-splits differently across shells (bash does by default; zsh does not unless `${=VAR}`/an array/`setopt SH_WORD_SPLIT` is used) — a real incident collapsed a 13-path delta into one corrupted `changed-manifest.txt` line this way, which then made `done`'s commit silently no-op (see below). Both subcommands also reject any single `--changed`/`--changed-file` entry containing an embedded newline (always a concatenation artifact, never legitimate) and surface one containing embedded whitespace-but-no-newline as a non-fatal `warnings` entry (ambiguous — a real path may contain a space) rather than guessing either way. `states/done.md`'s manifest-staging loop no longer swallows a `git add -A -- <path>` failure silently either: it always surfaces failed paths (with git's own error text) to the user, but does not treat "nothing got staged" as fatal on its own — a normal multi-iteration run legitimately reverts files it created, and that also fails `add -A` on a corrupted-manifest-line's usual signature (a genuinely reverted path is *not* silently no-op'd by git itself — the driver's own testing confirmed `add -A` returns exit 128 for it, same as a corrupted line; only the `|| true` used to make it look silent).
 
 ### Determinism: the advance echo is the single channel
 

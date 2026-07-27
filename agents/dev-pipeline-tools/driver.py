@@ -12,8 +12,8 @@ Usage:
   python3 driver.py status           --run <run_dir>
   python3 driver.py validate-config  --config <path> [--plan <path>]
   python3 driver.py validate-result  --type test|review|implementor|test_implementor|plan_review --file <path>
-  python3 driver.py check-boundary   --run <run_dir> --role <test_implementation|implementation> --changed <file...>
-  python3 driver.py record-changes   --run <run_dir> --changed <file...>
+  python3 driver.py check-boundary   --run <run_dir> --role <test_implementation|implementation> --changed <file...> [--changed-file <path>]
+  python3 driver.py record-changes   --run <run_dir> --changed <file...> [--changed-file <path>]
   python3 driver.py run-stage        --run <run_dir> --role <role> [--stage-input <file>]
   python3 driver.py finalize-stage   --run <run_dir> --role <role> [--stage-input <file>]
   python3 driver.py review-plan      --plan <path> --config <path> [--project <dir>]
@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.3.4"
+__version__ = "7.4.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -1737,9 +1737,11 @@ def cmd_resume(args) -> None:
         lines.append(f"python3 driver.py run-stage --run {run_dir} --role {role} "
                      f"--stage-input {iter_dir}/stage-input.json")
     lines.append("# record everything the run has produced (else `done` commits an "
-                 "incomplete change set):")
-    lines.append(f"#   git -C {proj} diff HEAD --name-only --relative   (plus untracked)")
-    lines.append(f"python3 driver.py record-changes --run {run_dir} --changed <those paths>")
+                 "incomplete change set); write the delta straight to a file, never a "
+                 "shell variable (bash/zsh disagree on unquoted word-splitting):")
+    lines.append(f"#   git -C {proj} diff HEAD --name-only --relative > changed.txt   "
+                 f"(plus untracked, appended)")
+    lines.append(f"python3 driver.py record-changes --run {run_dir} --changed-file changed.txt")
     lines.append(f"python3 driver.py advance --run {run_dir}")
     die("This run predates resume support (no last-advance.json). Finish it "
         "manually, then advance:\n  " + "\n  ".join(lines) +
@@ -2104,6 +2106,60 @@ def cmd_validate_result(args) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Shared: --changed / --changed-file resolution (check-boundary + record-changes)
+# ---------------------------------------------------------------------------
+
+def _resolve_changed_paths(args) -> "tuple[list[str], list[str]]":
+    """Merge --changed argv tokens with --changed-file lines (if given) into one
+    raw list of path strings, plus a separate list of non-fatal warnings.
+
+    Deliberately does NOT strip, normalize, or dedup — cmd_check_boundary and
+    cmd_record_changes each have their own (slightly different) normalization
+    downstream and must keep it unchanged; this only merges the two input
+    sources and validates for shell-splitting damage:
+
+    - An entry containing an embedded newline/CR is ALWAYS invalid: one line of
+      `git diff --name-only`/`ls-files` output can never itself contain a
+      newline, so this can only mean several paths got concatenated into one
+      token by a shell-quoting mistake (e.g. an unquoted multi-line shell
+      variable, which bash and zsh word-split differently on unquoted scalar
+      expansion — see CHANGELOG 7.4.0 for the incident this guards against).
+      Fatal: die() rather than silently corrupt the manifest.
+    - An entry containing embedded whitespace but no newline is AMBIGUOUS (a
+      legitimate path may itself contain a space) — flagged as a warning, not
+      rejected, so the caller can relay it to the user without false-failing
+      on a real space-containing filename.
+
+    `--changed-file` is the recommended way to pass a multi-path list: the
+    caller redirects git's output straight to a file (no shell variable, no
+    argv word-splitting involved at all), sidestepping this whole risk class
+    rather than just detecting it after the fact.
+    """
+    raw_items = list(args.changed or [])
+    changed_file = getattr(args, "changed_file", None)
+    if changed_file:
+        fp = pathlib.Path(changed_file)
+        if not fp.exists():
+            die(f"--changed-file not found: {fp}")
+        raw_items = raw_items + fp.read_text(encoding="utf-8").splitlines()
+
+    warnings = []
+    for raw in raw_items:
+        if "\n" in raw or "\r" in raw:
+            die("A --changed/--changed-file entry contains an embedded newline — "
+                "this means multiple paths were concatenated into a single token "
+                "(a shell-quoting mistake, e.g. an unquoted multi-line variable "
+                "that a shell didn't word-split the way you expected). Pass one "
+                "path per --changed argument, or one path per line via "
+                "--changed-file — never a joined blob. "
+                f"Offending entry: {raw!r}")
+        stripped = raw.strip()
+        if stripped and any(ch.isspace() for ch in stripped):
+            warnings.append(raw)
+    return raw_items, warnings
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: check-boundary (TDD role isolation)
 # ---------------------------------------------------------------------------
 
@@ -2125,25 +2181,27 @@ def cmd_check_boundary(args) -> None:
     if not test_paths:
         die("llm.test_implementor.test_paths is empty — cannot enforce the role boundary.")
 
-    changed = [c for c in (args.changed or []) if c.strip()]
+    changed_raw, changed_warnings = _resolve_changed_paths(args)
+    changed = [c for c in changed_raw if c.strip()]
     in_tests = [c for c in changed if matches_test_paths(c, test_paths)]
     out_tests = [c for c in changed if not matches_test_paths(c, test_paths)]
 
     if args.role == "test_implementation":
         if changed and not in_tests:
             emit({"ok": False, "reason": "no_match", "role": args.role, "violating": out_tests,
+                  "warnings": changed_warnings,
                   "message": "No changed file matched test_paths. test_paths is likely misconfigured "
                              "for this project's layout — fix it before continuing (do not loop)."})
             return
         ok = len(out_tests) == 0
         emit({"ok": ok, "reason": None if ok else "out_of_bounds", "role": args.role,
-              "violating": out_tests,
+              "violating": out_tests, "warnings": changed_warnings,
               "message": "" if ok else "The test author modified non-test (production) files; "
                                        "those changes must be reverted."})
     elif args.role == "implementation":
         ok = len(in_tests) == 0
         emit({"ok": ok, "reason": None if ok else "touched_tests", "role": args.role,
-              "violating": in_tests,
+              "violating": in_tests, "warnings": changed_warnings,
               "message": "" if ok else "The implementor modified test files; tests are the test "
                                        "author's domain and those changes must be reverted."})
     else:
@@ -2175,9 +2233,11 @@ def cmd_record_changes(args) -> None:
         die(f"Run directory not found: {run_dir}")
     manifest_path = run_dir / "changed-manifest.txt"
 
+    changed_raw, changed_warnings = _resolve_changed_paths(args)
+
     incoming = []
     skipped = []
-    for raw in (args.changed or []):
+    for raw in changed_raw:
         p = raw.strip()
         if not p:
             continue
@@ -2196,7 +2256,7 @@ def cmd_record_changes(args) -> None:
     merged = sorted(set(existing) | set(incoming))
     manifest_path.write_text("".join(f"{p}\n" for p in merged), encoding="utf-8")
 
-    emit({"recorded": incoming, "skipped": skipped,
+    emit({"recorded": incoming, "skipped": skipped, "warnings": changed_warnings,
           "manifest_path": str(manifest_path), "total": len(merged)})
 
 
@@ -2942,8 +3002,8 @@ DRIVER CLI
   status           Print current run state
   validate-config  Check config completeness and schema   [--plan <path>]
   validate-result  Check a test/review/implementor/test_implementor/plan_review result file
-  check-boundary   (TDD) verify a role only touched files it is allowed to
-  record-changes   Accumulate pipeline-produced files into changed-manifest.txt
+  check-boundary   (TDD) verify a role only touched files it is allowed to   [--changed-file <path>]
+  record-changes   Accumulate pipeline-produced files into changed-manifest.txt   [--changed-file <path>]
   run-stage        Execute a role via its configured runner (bash), or hand off (main-session/subagent)
   finalize-stage   Normalize + schema-validate a json result the SKILL got from a main-session/subagent runner
   review-plan      Standalone: run plan_reviewer against a plan.md (--plan-review; not a pipeline stage)
@@ -3057,10 +3117,12 @@ def main() -> None:
     p_cb.add_argument("--run", required=True)
     p_cb.add_argument("--role", required=True, choices=["test_implementation", "implementation"])
     p_cb.add_argument("--changed", nargs="*", default=[])
+    p_cb.add_argument("--changed-file", dest="changed_file", default=None)
 
     p_rc = sub.add_parser("record-changes")
     p_rc.add_argument("--run", required=True)
     p_rc.add_argument("--changed", nargs="*", default=[])
+    p_rc.add_argument("--changed-file", dest="changed_file", default=None)
 
     p_rs = sub.add_parser("run-stage")
     p_rs.add_argument("--run", required=True)

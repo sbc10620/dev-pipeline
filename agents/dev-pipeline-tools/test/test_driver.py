@@ -2258,6 +2258,55 @@ class TestCheckBoundary(PipelineTestCase):
         self.assertEqual(r.json["reason"], "touched_tests")
         self.assertEqual(r.json["violating"], ["tests/test_a.py"])
 
+    # --- --changed-file (7.4.0): shell-splitting-proof multi-path input -------
+
+    def test_changed_file_round_trip(self):
+        p = self._run()
+        cf = p.run_dir / "changed.txt"
+        cf.write_text("src/app.py\nsrc/util.py\n", encoding="utf-8")
+        r = run_driver("check-boundary", "--run", str(p.run_dir),
+                       "--role", "implementation", "--changed-file", str(cf))
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(r.json["ok"])
+        self.assertEqual(r.json["warnings"], [])
+
+    def test_changed_and_changed_file_merge(self):
+        p = self._run()
+        cf = p.run_dir / "changed.txt"
+        cf.write_text("src/util.py\n", encoding="utf-8")
+        r = run_driver("check-boundary", "--run", str(p.run_dir),
+                       "--role", "implementation", "--changed", "tests/test_a.py",
+                       "--changed-file", str(cf))
+        self.assertEqual(r.returncode, 0)
+        # merged input includes both sources, so the boundary violation from
+        # --changed is still caught alongside the --changed-file entry.
+        self.assertFalse(r.json["ok"])
+        self.assertEqual(r.json["violating"], ["tests/test_a.py"])
+
+    def test_changed_file_missing_errors(self):
+        p = self._run()
+        r = run_driver("check-boundary", "--run", str(p.run_dir),
+                       "--role", "implementation", "--changed-file", "/nonexistent/changed.txt")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_embedded_newline_in_changed_dies(self):
+        # A single --changed token containing a real newline can only be several
+        # paths concatenated by a shell-quoting mistake (bash/zsh word-splitting
+        # disagreement) — see CHANGELOG 7.4.0. Must die, not silently corrupt.
+        p = self._run()
+        r = run_driver("check-boundary", "--run", str(p.run_dir), "--role", "implementation",
+                       "--changed", "src/app.py\nsrc/util.py")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("embedded newline", r.stderr)
+
+    def test_embedded_whitespace_no_newline_is_warning_not_fatal(self):
+        # Ambiguous (a real path could contain a space) — must NOT die, but
+        # must be surfaced as a warning so the caller can relay it.
+        p = self._run()
+        r = self._check(p, "implementation", ["src/app.py src/util.py"])
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.json["warnings"], ["src/app.py src/util.py"])
+
 
 class TestRecordChanges(PipelineTestCase):
     """The commit/review manifest accumulator (record-changes)."""
@@ -2311,6 +2360,62 @@ class TestRecordChanges(PipelineTestCase):
         r = run_driver("record-changes", "--run", "/nonexistent/run-dir",
                        "--changed", "a.py")
         self.assertNotEqual(r.returncode, 0)
+
+    # --- --changed-file (7.4.0): shell-splitting-proof multi-path input -------
+
+    def test_changed_file_round_trip(self):
+        p = self._init()
+        cf = p.run_dir / "changed.txt"
+        cf.write_text("src/b.py\nsrc/a.py\n", encoding="utf-8")
+        r = run_driver("record-changes", "--run", str(p.run_dir), "--changed-file", str(cf))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.json["warnings"], [])
+        self.assertEqual(self._manifest(p), ["src/a.py", "src/b.py"])
+
+    def test_changed_and_changed_file_merge(self):
+        p = self._init()
+        cf = p.run_dir / "changed.txt"
+        cf.write_text("src/c.py\n", encoding="utf-8")
+        r = run_driver("record-changes", "--run", str(p.run_dir),
+                       "--changed", "src/a.py", "--changed-file", str(cf))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self._manifest(p), ["src/a.py", "src/c.py"])
+
+    def test_changed_file_missing_errors(self):
+        p = self._init()
+        r = run_driver("record-changes", "--run", str(p.run_dir),
+                       "--changed-file", "/nonexistent/changed.txt")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_embedded_newline_in_changed_dies(self):
+        # A single --changed token containing a real newline can only be several
+        # paths concatenated by a shell-quoting mistake — see CHANGELOG 7.4.0.
+        # This is the exact shape of the reported incident: a shell variable
+        # holding a multi-line delta, re-expanded unquoted into one argv token.
+        p = self._init()
+        r = run_driver("record-changes", "--run", str(p.run_dir),
+                       "--changed", "src/a.py\nsrc/b.py\n...\nsrc/m.py")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("embedded newline", r.stderr)
+        # And critically: nothing was written to the manifest as a corrupted blob.
+        self.assertEqual(self._manifest(p), [])
+
+    def test_embedded_whitespace_no_newline_is_warning_not_fatal(self):
+        # Ambiguous (a real path could contain a space) — recorded as-is, but
+        # surfaced as a warning rather than silently accepted with no signal.
+        p = self._init()
+        r = self._record(p, ["src/a.py src/b.py"])
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.json["warnings"], ["src/a.py src/b.py"])
+        self.assertEqual(r.json["recorded"], ["src/a.py src/b.py"])
+
+    def test_changed_file_with_blank_lines(self):
+        p = self._init()
+        cf = p.run_dir / "changed.txt"
+        cf.write_text("src/a.py\n\n  \nsrc/b.py\n", encoding="utf-8")
+        r = run_driver("record-changes", "--run", str(p.run_dir), "--changed-file", str(cf))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self._manifest(p), ["src/a.py", "src/b.py"])
 
 
 class TestAdvanceEchoes(PipelineTestCase):

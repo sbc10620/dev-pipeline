@@ -101,21 +101,30 @@ def _write_review_diff(proj, run_dir, changes_diff):
 
 def _done_commit(proj, run_dir, plan_path):
     """done.md: manifest-scoped commit (stage only manifest paths; exclude plan.md
-    and .dev-pipeline). Returns the commit sha, or None if nothing was staged."""
+    and .dev-pipeline). A path that fails to stage (pathspec matched nothing — a
+    normal create-then-revert across iterations, or a corrupted manifest line) is
+    recorded in `failures` rather than silently discarded (see CHANGELOG 7.4.0),
+    but never aborts the run — a manifest whose every path failed to stage simply
+    yields no commit (commit=None), same as a legitimately empty manifest;
+    `failures` is what lets a caller distinguish the two.
+    Returns (commit_sha_or_None, failures: list[(path, stderr)])."""
     paths = _manifest_paths(run_dir)
     if _git(proj, "rev-parse", "--verify", "-q", "HEAD").returncode == 0:
         _git(proj, "reset", "-q")
     else:
         _git(proj, "rm", "-r", "--cached", "-q", "--", ".")   # fresh repo, no HEAD
+    failures = []
     for p in paths:
-        _git(proj, "add", "-A", "--", p)
+        r = _git(proj, "add", "-A", "--", p)
+        if r.returncode != 0:
+            failures.append((p, (r.stderr or r.stdout).strip()))
     _git(proj, "reset", "-q", "HEAD", "--", str(plan_path))
     _git(proj, "reset", "-q", "HEAD", "--", ".dev-pipeline")
     if not _git(proj, "diff", "--cached", "--name-only").stdout.strip():
-        return None
+        return None, failures
     _git(proj, "-c", "user.email=e2e@dev-pipeline.local", "-c", "user.name=dp-e2e",
          "commit", "-q", "-m", "dev-pipeline e2e run")
-    return _git(proj, "rev-parse", "HEAD").stdout.strip()
+    return _git(proj, "rev-parse", "HEAD").stdout.strip(), failures
 
 
 def _run_stage(driver_path, run_dir, role, iter_dir):
@@ -174,14 +183,20 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
             _git(proj, "add", "-A")                      # boundary/manifest baseline
             _run_stage(driver_path, run_dir, role, iter_dir)
             delta = _delta(proj)
+            # Mirrors states/implementation.md|test_implementation.md Step 4: the
+            # delta is written to a scratch file and passed via --changed-file,
+            # never through a shell variable (see CHANGELOG 7.4.0) — this also
+            # exercises --changed-file itself as part of the deterministic suite.
+            changed_file = pathlib.Path(iter_dir) / "changed-paths.txt"
+            changed_file.write_text("".join(f"{p}\n" for p in delta), encoding="utf-8")
             if state_tdd:                                # boundary check is TDD-only
                 bproc, bj = _driver(driver_path, "check-boundary", "--run", run_dir,
-                                    "--role", BOUNDARY_ROLE[role], "--changed", *delta)
+                                    "--role", BOUNDARY_ROLE[role], "--changed-file", str(changed_file))
                 ok = bool(bj and bj.get("ok"))
                 boundary.append({"role": role, "ok": ok, "changed": delta})
                 if not ok:
                     raise PipelineError(f"boundary {role} failed: {bproc.stdout}")
-            rproc, _ = _driver(driver_path, "record-changes", "--run", run_dir, "--changed", *delta)
+            rproc, _ = _driver(driver_path, "record-changes", "--run", run_dir, "--changed-file", str(changed_file))
             if rproc.returncode != 0:
                 raise PipelineError(f"record-changes failed: {rproc.stdout}\n{rproc.stderr}")
 
@@ -196,7 +211,7 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
     else:
         raise PipelineError(f"exceeded {max_steps} steps without terminating (trace={trace})")
 
-    commit = _done_commit(proj, run_dir, plan_path) if state == "done" else None
+    commit, stage_failures = _done_commit(proj, run_dir, plan_path) if state == "done" else (None, [])
     _, st = _driver(driver_path, "status", "--run", run_dir)
     return {
         "final_state": state,
@@ -207,4 +222,5 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
         "review_diff_paths": review_diff_paths,
         "review_diff_had_new_file": review_diff_had_new_file,
         "commit": commit,
+        "stage_failures": stage_failures,
     }

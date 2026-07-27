@@ -19,10 +19,19 @@
         # (Step 0) makes this a non-issue in practice.
         git -C <work_root> rm -r --cached -q -- . 2>/dev/null || true
       fi
-      # 2. Stage ONLY manifest paths. `add -A` also stages deletions; a path that was
-      #    created and later reverted (never tracked, now absent) is silently skipped.
+      # 2. Stage ONLY manifest paths. `add -A` also stages deletions — but a path
+      #    that was created and later reverted DOES still fail here (`add -A`
+      #    returns exit 128, "pathspec did not match any files"; it is a genuine
+      #    failure, not a graceful no-op — verified directly, this repo's prior
+      #    comment claiming otherwise was wrong). That is a normal, benign outcome
+      #    across a multi-iteration run, so it must NOT be treated as fatal — but
+      #    it also must never be swallowed silently again (a real incident: a
+      #    corrupted manifest line failed exactly this way and the run reported
+      #    success with no commit at all — see CHANGELOG 7.4.0). Capture every
+      #    failure's real error text instead of discarding it:
+      failures=""
       while IFS= read -r p; do [ -n "$p" ] || continue
-        git -C <work_root> add -A -- "$p" 2>/dev/null || true
+        err=$(git -C <work_root> add -A -- "$p" 2>&1) || failures="${failures}${p}: ${err}"$'\n'
       done < <run_dir>/changed-manifest.txt
       # 3. Defensive excludes (plan.md / .dev-pipeline must never be committed;
       #    the contract lives under .dev-pipeline so it is covered by that path).
@@ -36,6 +45,9 @@
       git -C <work_root> reset HEAD -- <plan_path>
       git -C <work_root> check-ignore -q .dev-pipeline || git -C <work_root> reset HEAD -- <work_root>/.dev-pipeline
       ```
+  - **Surface any staging failures before deciding what happened** (manifest-present path only — `failures` from step 2 above). **Never auto-stop the run over this** — a normal multi-iteration run legitimately reverts files, and every such revert lands here as one of these failures, so treat it as informational, not an error condition on its own:
+    - `failures` non-empty → show the user every failed path with its git error, in full. For each one whose path contains embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug (see CHANGELOG 7.4.0) — a path with no embedded whitespace gets no such speculative note, since it's most likely just a normal reverted file.
+    - `failures` empty → nothing to report, proceed silently as before.
   - **Commit only if something is staged**, with a one-line summary and a Co-Authored-By footer naming the model executing this skill. Substitute **only** `<orchestrator model>` with your own model name (the LLM running this skill); `<noreply@dev-pipeline.local>` is a literal git-trailer email — leave it as-is. If you cannot determine your model name, use `dev-pipeline orchestrator`.
     ```bash
     git -C <work_root> diff --cached --quiet || git -C <work_root> commit -m "<summary>
@@ -43,6 +55,7 @@
     Co-Authored-By: <orchestrator model> <noreply@dev-pipeline.local>"
     ```
     Do NOT push. (In TDD, the authored tests are part of the implementation and are committed normally.)
+    - **If nothing ended up staged AND the manifest was non-empty** (every recorded path failed to stage): this is exactly the case the failure list above should already have made visible — make sure the user has explicitly seen it, and tell them plainly: "No commit was made — every path in `changed-manifest.txt` failed to stage. If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report this run as a silent no-op.
   - If not a git repo: inform the user that commit was skipped.
 
 - [Step 2] **Rebase and merge the worktree branch, then clean up** — only if the echoed `worktree_branch` is set (this run used `--worktree`). Skip this entire step for a normal run. `project_root` is the user's **real checkout** here, so this never touches it without verifying first — a bad rebase/merge attempt would leave the one thing `--worktree` exists to protect in a conflicted state.
@@ -143,6 +156,7 @@
 
 **Checklist:**
 - [ ] Commit done against `work_root` (or skipped with notification); plan.md/.dev-pipeline (incl. contract.md) NOT committed
+- [ ] Any manifest staging failures were surfaced to the user (never silently swallowed) — including the explicit "no commit made, every path failed" case when it occurred
 - [ ] (worktree run) both preconditions (`project_root` AND `work_root`) checked before any rebase attempt; rebase + fast-forward merge succeeded and `cleanup-worktree` ran, **or** the run stopped with the worktree/branch preserved and clear manual instructions given (including which of the three failure classes — precondition / rebase conflict / fast-forward failure — applied)
 - [ ] Retrospective output with the orchestrator model and a section per state that ran (TDD states included only when tdd_mode)
 - [ ] Self-evolution skipped or done conservatively (committed separately, against `project_root`, if any change)

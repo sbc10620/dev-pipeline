@@ -9,6 +9,95 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.4.0] - 2026-07-27
+
+A user hit a real production incident: during `--resume`, a run's git delta (13 paths) got
+collapsed into a single `changed-manifest.txt` line, and `done`'s commit step silently produced
+no commit at all — no error, no warning. Root cause: `states/resume.md`/`implementation.md`/
+`test_implementation.md` only ever described the delta-passing step as a prose placeholder
+(`--changed <path1> <path2> ...`) that the orchestrating host LLM turns into a real shell command
+each time; if that command routes the delta through a shell variable and re-expands it unquoted,
+bash and zsh disagree on whether it word-splits (zsh does not, by default, unless `${=VAR}`/an
+array/`setopt SH_WORD_SPLIT` is used) — under a shell that doesn't split it, all N paths arrive as
+one argv token, and neither `cmd_record_changes` nor `cmd_check_boundary` re-split on internal
+whitespace. `states/done.md`'s staging loop then swallowed the resulting `git add -A` failure with
+`2>/dev/null || true`, so the corrupted manifest line produced total silence instead of a visible
+problem.
+
+An adversarial review of the initial fix plan (opus subagent) caught three further defects before
+any of this shipped, all independently reproduced in a scratch repo before being fixed:
+- The originally-proposed "nothing staged ⇒ hard stop" logic would have false-positived on a
+  completely normal multi-iteration run where a file is created in one iteration and reverted in
+  a later one — `git add -A -- <path>` genuinely returns exit 128 for that case too (verified
+  directly; the pre-existing code comment claiming it "is silently skipped" was simply wrong —
+  `|| true` was doing all the work of making it look that way).
+- A first draft of the failure-message accumulation used `"${failures}${p}\n"` inside double
+  quotes, which is a literal backslash-n, not a newline (verified with `cat -A`).
+- A first draft of `resume.md`'s "subtract already-recorded paths" step used `comm -23`, which
+  silently produces wrong output when its two inputs aren't sorted in the same collation —
+  reproduced directly: `changed-manifest.txt` is Python-`sorted()` (codepoint order) while a
+  shell `sort -u`'s collation depends on locale, and a locale mismatch made `comm` both warn
+  *and* return spurious entries. Replaced with an order-independent `awk` set difference.
+
+### Added
+- **`driver.py`**: `check-boundary`/`record-changes` gain `--changed-file <path>` (one path per
+  line), read via a new shared `_resolve_changed_paths()` helper. This is the recommended way to
+  pass a multi-path delta — the caller redirects `git diff`/`ls-files` output straight to a file
+  (no shell variable, no argv word-splitting involved at all), eliminating the risk class rather
+  than just detecting it after the fact. `--changed` is unchanged and still works exactly as
+  before (full backward compatibility — existing callers, including `e2e_lib.py`'s prior calls,
+  needed no behavior change, only a call-site update to exercise the new flag).
+- **`driver.py`**: both subcommands now reject (die) any single `--changed`/`--changed-file` entry
+  containing an embedded newline/CR — a single line of git output can never contain one, so its
+  presence always means several paths were concatenated by a shell-quoting mistake. An entry
+  containing embedded whitespace but no newline is ambiguous (a legitimate path may itself
+  contain a space) and is instead surfaced as a non-fatal `warnings` list in both commands' JSON
+  output, so a caller can relay it without false-failing on a real space-containing filename.
+
+### Fixed
+- **`states/done.md`**: the manifest-staging loop no longer swallows a `git add -A -- <path>`
+  failure with `2>/dev/null || true`. It captures every failure's real git error text and always
+  surfaces it to the user — but does **not** treat "nothing got staged" as fatal on its own (see
+  the false-positive finding above): a normal reverted-file case and a corrupted-manifest-line
+  case produce the identical git failure, so the fix is to always show what failed (with a
+  space-containing-path heads-up when relevant), never to auto-stop the run over it. The one
+  exception: if the manifest was non-empty and *every* path failed to stage, that is now told to
+  the user explicitly ("no commit was made — inspect changed-manifest.txt") instead of the prior
+  complete silence.
+- **`states/implementation.md`/`test_implementation.md`/`resume.md`**: the delta-computation steps
+  now write straight to a scratch file (`<iter_dir>/changed-paths.txt`, or
+  `resume-raw-delta.txt`/`resume-remainder.txt` for the resume re-entry case) and pass it via
+  `--changed-file`, instead of describing a shell-variable-based `--changed <path1> <path2> ...`
+  placeholder that left the actual (shell-dialect-dependent) construction to the orchestrator.
+- **`states/resume.md`**: the "subtract what's already recorded" step now uses an order-independent
+  `awk 'NR==FNR{seen[$0];next} !($0 in seen)'` set difference instead of `comm -23`, which requires
+  matching sort collation between its two inputs and silently misbehaves otherwise.
+- **`driver.py`** `cmd_resume`'s no-`last-advance.json` manual-recovery recipe now recommends
+  `--changed-file` too, for the same reason.
+
+### Changed
+- **`states/review.md`**: unchanged in logic (its per-path `add -N` loop already isolates a
+  corrupted manifest line's failure from the other, valid entries), but a comment now cross-
+  references that `record-changes` already surfaces this failure class as a `warnings` entry
+  before `review` ever runs.
+
+### Testing
+- `test_driver.py`: new tests on both `check-boundary` and `record-changes` covering
+  `--changed-file` round-trips, `--changed`+`--changed-file` merging, a missing `--changed-file`
+  erroring cleanly, an embedded-newline entry dying with nothing written to the manifest, and an
+  embedded-whitespace-only entry landing in `warnings` without failing the call. All prior tests
+  in both classes pass unchanged (the shared resolution helper preserves each command's existing
+  strip/normalize semantics exactly).
+- `e2e_lib.py`: `run_pipeline_to_done` now writes the per-iteration delta to a scratch file and
+  calls `check-boundary`/`record-changes` with `--changed-file`, exercising the new flag inside
+  the deterministic TDD/non-TDD full-run suite. `_done_commit` now returns
+  `(commit_sha_or_None, failures)` and the pipeline summary gains a `stage_failures` field.
+- The `awk` set-difference replacement for `comm` was verified directly in a scratch repo with
+  deliberately out-of-order inputs (confirming `comm -23` really does emit wrong entries there,
+  and the `awk` replacement doesn't); this and the `create-then-revert` git behavior are not
+  covered by an automated resume-simulation harness (none exists yet for `--resume`) — documented
+  here as an accepted, honest gap rather than claimed as tested.
+
 ## [7.3.4] - 2026-07-24
 
 A final pre-merge Opus adversarial review of all 5 `plan_reviewer` commits (7.3.0-7.3.3) against `main` found
