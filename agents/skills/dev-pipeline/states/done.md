@@ -28,34 +28,45 @@
       #    it also must never be swallowed silently again (a real incident: a
       #    corrupted manifest line failed exactly this way and the run reported
       #    success with no commit at all — see CHANGELOG 7.4.0). Capture every
-      #    failure's real error text instead of discarding it:
+      #    failure's real error text instead of discarding it, and print it as
+      #    part of THIS command's own output (a shell variable does not survive
+      #    into a later, separate command — this block must show it itself, or
+      #    it is exactly as silent as the bug it replaces). The accumulator uses
+      #    a real embedded newline, not `$'\n'` — that syntax is a bash/zsh-only
+      #    ANSI-C-quoting extension and silently produces the 4 literal
+      #    characters `$`, `\`, `n` (not a newline) under a POSIX `/bin/sh` like
+      #    dash, verified directly:
       failures=""
       while IFS= read -r p; do [ -n "$p" ] || continue
-        err=$(git -C <work_root> add -A -- "$p" 2>&1) || failures="${failures}${p}: ${err}"$'\n'
+        err=$(git -C <work_root> add -A -- "$p" 2>&1) || failures="${failures}${p}: ${err}
+"
       done < <run_dir>/changed-manifest.txt
+      [ -z "$failures" ] || printf '%s' "$failures"
       # 3. Defensive excludes (plan.md / .dev-pipeline must never be committed;
       #    the contract lives under .dev-pipeline so it is covered by that path).
       git -C <work_root> reset -q HEAD -- <plan_path> 2>/dev/null || true
       git -C <work_root> check-ignore -q .dev-pipeline || \
         git -C <work_root> reset -q HEAD -- <work_root>/.dev-pipeline 2>/dev/null || true
       ```
+      **If this command's own output includes staging failures** (printed above, in `path: git error text` lines — that output IS the signal, do not try to re-derive it from a separate step), relay every one to the user in full. For each failed path that contains embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug (see CHANGELOG 7.4.0); a path with no embedded whitespace gets no such speculative note, since it's most likely just a normal reverted file. **Never auto-stop the run over this** — a normal multi-iteration run legitimately reverts files, and every such revert produces one of these lines, so treat it as informational, not an error condition on its own.
     - **If the manifest does NOT exist** (e.g. a run started by an older driver before `record-changes`): fall back to the legacy `git add -A` flow and **warn the user**: "No change manifest found — committing with `git add -A`, so untracked files are NOT filtered. Review the staged set before this commits."
       ```bash
       git -C <work_root> add -A
       git -C <work_root> reset HEAD -- <plan_path>
       git -C <work_root> check-ignore -q .dev-pipeline || git -C <work_root> reset HEAD -- <work_root>/.dev-pipeline
       ```
-  - **Surface any staging failures before deciding what happened** (manifest-present path only — `failures` from step 2 above). **Never auto-stop the run over this** — a normal multi-iteration run legitimately reverts files, and every such revert lands here as one of these failures, so treat it as informational, not an error condition on its own:
-    - `failures` non-empty → show the user every failed path with its git error, in full. For each one whose path contains embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug (see CHANGELOG 7.4.0) — a path with no embedded whitespace gets no such speculative note, since it's most likely just a normal reverted file.
-    - `failures` empty → nothing to report, proceed silently as before.
-  - **Commit only if something is staged**, with a one-line summary and a Co-Authored-By footer naming the model executing this skill. Substitute **only** `<orchestrator model>` with your own model name (the LLM running this skill); `<noreply@dev-pipeline.local>` is a literal git-trailer email — leave it as-is. If you cannot determine your model name, use `dev-pipeline orchestrator`.
+  - **Commit only if something is staged**, with a one-line summary and a Co-Authored-By footer naming the model executing this skill. Substitute **only** `<orchestrator model>` with your own model name (the LLM running this skill); `<noreply@dev-pipeline.local>` is a literal git-trailer email — leave it as-is. If you cannot determine your model name, use `dev-pipeline orchestrator`. The same command also prints an explicit marker when the manifest was non-empty but nothing ended up staged — **do not try to reconstruct this condition from English description; run this exact check**, since `git diff --cached --quiet`'s result is otherwise consumed by the `||` and lost:
     ```bash
+    git -C <work_root> diff --cached --quiet; nothing_staged=$?
     git -C <work_root> diff --cached --quiet || git -C <work_root> commit -m "<summary>
 
     Co-Authored-By: <orchestrator model> <noreply@dev-pipeline.local>"
+    if [ "$nothing_staged" = "0" ] && [ -s <run_dir>/changed-manifest.txt ]; then
+      echo "ALL-MANIFEST-PATHS-FAILED-TO-STAGE"
+    fi
     ```
     Do NOT push. (In TDD, the authored tests are part of the implementation and are committed normally.)
-    - **If nothing ended up staged AND the manifest was non-empty** (every recorded path failed to stage): this is exactly the case the failure list above should already have made visible — make sure the user has explicitly seen it, and tell them plainly: "No commit was made — every path in `changed-manifest.txt` failed to stage. If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report this run as a silent no-op.
+    - **If this command's own output includes `ALL-MANIFEST-PATHS-FAILED-TO-STAGE`**: this is exactly the case the failure lines from step 2 above should already have made visible — make sure the user has explicitly seen those, and tell them plainly: "No commit was made — every path in `changed-manifest.txt` failed to stage. If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report this run as a silent no-op.
   - If not a git repo: inform the user that commit was skipped.
 
 - [Step 2] **Rebase and merge the worktree branch, then clean up** — only if the echoed `worktree_branch` is set (this run used `--worktree`). Skip this entire step for a normal run. `project_root` is the user's **real checkout** here, so this never touches it without verifying first — a bad rebase/merge attempt would leave the one thing `--worktree` exists to protect in a conflicted state.

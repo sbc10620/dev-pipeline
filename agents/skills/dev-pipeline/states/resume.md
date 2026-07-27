@@ -25,9 +25,12 @@
   { git -C <work_root> -c core.quotePath=false diff --name-only --relative; \
     git -C <work_root> -c core.quotePath=false ls-files --others --exclude-standard; } | sort -u > <iter_dir>/resume-raw-delta.txt
   ```
-  - **Subtract what's already recorded.** Drop any path already in `<run_dir>/changed-manifest.txt` — those were recorded and boundary-checked when their stage produced them. The **remainder** is the interrupted stage's unrecorded output. Compute it with an order-independent set difference — do **not** use `comm` (it requires both inputs sorted in the *same* collation, and `changed-manifest.txt` is Python-sorted while a shell `sort -u`'s locale collation can silently disagree, making `comm` emit wrong output with no visible error beyond a warning):
+  - **Subtract what's already recorded.** Drop any path already in `<run_dir>/changed-manifest.txt` — those were recorded and boundary-checked when their stage produced them. The **remainder** is the interrupted stage's unrecorded output. Compute it with an order-independent set difference — do **not** use `comm` (it requires both inputs sorted in the *same* collation, and `changed-manifest.txt` is Python-sorted while a shell `sort -u`'s locale collation can silently disagree, making `comm` emit wrong output with no visible error beyond a warning) — and do **not** use the `NR==FNR` awk idiom either (it silently returns nothing — the whole delta is dropped — when `changed-manifest.txt` is empty or absent, exactly the case a run's *first* authoring stage crashing produces, since the manifest doesn't exist until `record-changes` first writes it). Use `getline` to load the manifest up front instead, which is empty/missing-safe by construction (verified directly against all three cases — missing, empty, and non-empty-with-overlap):
     ```bash
-    awk 'NR==FNR{seen[$0];next} !($0 in seen)' <run_dir>/changed-manifest.txt - < <iter_dir>/resume-raw-delta.txt > <iter_dir>/resume-remainder.txt
+    awk -v manifest="<run_dir>/changed-manifest.txt" '
+      BEGIN { while ((getline line < manifest) > 0) seen[line] = 1 }
+      !($0 in seen)
+    ' < <iter_dir>/resume-raw-delta.txt > <iter_dir>/resume-remainder.txt
     ```
   - **Boundary check the remainder — only when `tdd_mode` is true** — with the current state's role (`implementation` re-entry → `--role implementation`; `test_implementation` → `--role test_implementation`):
     ```bash

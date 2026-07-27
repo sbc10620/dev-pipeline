@@ -2141,7 +2141,17 @@ def _resolve_changed_paths(args) -> "tuple[list[str], list[str]]":
         fp = pathlib.Path(changed_file)
         if not fp.exists():
             die(f"--changed-file not found: {fp}")
-        raw_items = raw_items + fp.read_text(encoding="utf-8").splitlines()
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError as e:
+            die(f"--changed-file {fp} is not valid UTF-8: {e}")
+        # split("\n"), NOT splitlines(): splitlines() also breaks on \x0b, \x0c,
+        # \x85, U+2028/U+2029 — all legal filename bytes/codepoints on Linux —
+        # which would silently cut one path into two before the embedded-\r
+        # check below ever sees it. split("\n") only splits on the byte git
+        # itself uses as a line separator, so a real \r (a CRLF-terminated
+        # file) still reaches that check intact.
+        raw_items = raw_items + text.split("\n")
 
     warnings = []
     for raw in raw_items:

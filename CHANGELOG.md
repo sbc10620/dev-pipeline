@@ -92,11 +92,53 @@ any of this shipped, all independently reproduced in a scratch repo before being
   calls `check-boundary`/`record-changes` with `--changed-file`, exercising the new flag inside
   the deterministic TDD/non-TDD full-run suite. `_done_commit` now returns
   `(commit_sha_or_None, failures)` and the pipeline summary gains a `stage_failures` field.
-- The `awk` set-difference replacement for `comm` was verified directly in a scratch repo with
-  deliberately out-of-order inputs (confirming `comm -23` really does emit wrong entries there,
-  and the `awk` replacement doesn't); this and the `create-then-revert` git behavior are not
-  covered by an automated resume-simulation harness (none exists yet for `--resume`) — documented
-  here as an accepted, honest gap rather than claimed as tested.
+- The `awk` set-difference approach was verified directly in a scratch repo against out-of-order
+  inputs (confirming `comm -23` really does emit wrong entries there) and, after the second review
+  round below, against an empty and a missing manifest file too; the `create-then-revert` git
+  behavior (`add -A` returns 128 for it, same as a corrupted line) was likewise verified directly.
+  None of this is covered by an automated resume-simulation harness (none exists yet for
+  `--resume`) — documented here as an accepted, honest gap rather than claimed as tested; the
+  `states/done.md` failure-surfacing logic below has the same limitation for the same reason
+  (it's markdown-embedded shell, not Python `driver.py` code, so `test_driver.py` cannot reach it).
+
+A second adversarial review of the merged commit (opus subagent, same session) — reviewing the
+actual diff rather than the plan — found four further real defects, each reproduced directly
+before being fixed, none of which the first review round or the test suite could have caught
+(all four are in markdown-embedded shell, invisible to `test_driver.py`):
+- The first `awk 'NR==FNR{...}'` set-difference silently returned **nothing** (dropping the whole
+  recovered delta) whenever `changed-manifest.txt` was empty or absent — exactly the state a
+  crash before a run's first `record-changes` call leaves it in. `NR==FNR` only reliably means
+  "still reading the first file" when that file is non-empty; with an empty first file, `NR==FNR`
+  stays true into the *second* file's first lines too, misclassifying raw-delta paths as already-
+  recorded ones. Fixed by loading the manifest up front via `getline line < manifest` in a `BEGIN`
+  block instead, which is empty/missing-safe by construction (verified against all three cases).
+- `states/done.md`'s staging-failure text was captured into a `failures` shell variable but never
+  printed anywhere — the bullet describing "surface it to the user" was a separate prose step with
+  no command of its own, and a shell variable does not survive from one fenced `bash` block to
+  another (each is typically its own subprocess). The fix commit's headline claim ("no longer
+  swallows failures silently") was therefore not actually true as shipped. Fixed by having the
+  same block that captures `failures` also `printf` it as part of its own output.
+- The same block's `failures="${failures}${p}: ${err}"$'\n'` used `$'\n'` (bash/zsh ANSI-C
+  quoting) to append a newline — under a POSIX `/bin/sh` without that extension (e.g. `dash`,
+  which is `/bin/sh` on Debian/Ubuntu), `$'\n'` is not special syntax at all and produces the 4
+  literal characters `$`, `\`, `n` (verified with `dash -c` + `cat -A`), silently reintroducing a
+  variant of the exact "literal backslash-n instead of a real newline" defect the *first* review
+  round already caught and fixed once. Replaced with a real embedded newline written directly in
+  the double-quoted string (portable to any POSIX shell, no special quoting syntax needed).
+- `done.md`'s "nothing staged AND the manifest was non-empty" condition was described only in
+  English, with no concrete command — and the one git command that could answer it
+  (`git diff --cached --quiet`) was consumed by the adjacent `||` used to gate the commit, leaving
+  nothing for the orchestrator to actually check. Fixed by capturing that exit code explicitly and
+  printing a literal `ALL-MANIFEST-PATHS-FAILED-TO-STAGE` marker when both conditions hold, so the
+  orchestrator has something concrete to look for in its own command output instead of having to
+  infer the condition itself.
+
+Two lower-severity findings were fixed the same pass: `--changed-file`'s file read used
+`splitlines()`, which also breaks on `\x0b`/`\x0c`/`\x85`/U+2028/U+2029 (all legal in a Linux
+filename), silently splitting one path into two before the embedded-newline check could see it —
+changed to `split("\n")`, which only splits on the byte git itself uses. And a non-UTF-8
+`--changed-file` raised an uncaught `UnicodeDecodeError` (a traceback) instead of a clean `die()` —
+now caught explicitly.
 
 ## [7.3.4] - 2026-07-24
 
