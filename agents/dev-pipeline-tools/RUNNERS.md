@@ -250,6 +250,8 @@ See Security above: no hard sandbox for cline.
 
 Not a pipeline stage — invoked on demand via `/dev-pipeline --plan-review <plan.md>` / `driver review-plan` (see AGENTS.md), never automatically during planning or a run. Same shape and same read-only sandbox rationale as the reviewer above: it Reads `plan.md` and, at most, the repo it references, and must never edit `plan.md` itself. Unlike every other role, it is **opt-in** — `runners.plan_reviewer` / `llm.plan_reviewer` are absent from a freshly bootstrapped config and do not affect `config_complete`; add them (via `--update-config`, or the one-time prompt `--plan-review` shows) only once you actually want a second opinion on a plan.
 
+Only the **claude** template below has been run through the real `driver review-plan` (see "Verified combinations"); the **codex** and **cline** templates are unverified for this role — they're carried over from the reviewer templates by the same command-shape reasoning, not confirmed to actually work with `review-plan`'s inputs (`plan_path` + `plan_reviewer_config`, no `changes_diff`).
+
 **claude**
 ```json
 { "type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Grep Glob > {output_file}", "normalizer": "default" }
@@ -276,7 +278,10 @@ tiny scratch project — the same code path the SKILL uses, including
 `output_directive()`'s command-shape branching and the log-streaming in
 `_run_one`. The `run-stage` round initially covered only the `reviewer` role
 (2026-07-11); the 2026-07-12 codex re-verification (below) extended it to
-`implementor`/`tester`/`test_implementor` too, for that CLI.
+`implementor`/`tester`/`test_implementor` too, for that CLI. The 2026-07-27
+claude verification extended it to `plan_reviewer`, via the standalone
+`driver review-plan` entry point rather than `run-stage` directly (`review-plan`
+tail-calls the same `run-stage` machinery — see its docstring in `driver.py`).
 
 | Date | CLI | Version | What was run | Result | Log |
 |---|---|---|---|---|---|
@@ -288,6 +293,7 @@ tiny scratch project — the same code path the SKILL uses, including
 | 2026-07-12 | `codex` | 0.143.0 | **`driver run-stage --role implementor`**, CURRENT template | ✅ `ok:true`; file created with the contractually-correct implementation (`return a * 2`) | ✅ real-time, progressive growth over 44s (many increments, not one dump), rich reasoning text throughout |
 | 2026-07-12 | `codex` | 0.143.0 | **`driver run-stage --role tester`**, CURRENT template | ✅ `ok:true`, schema-valid `test-result.json`; ran the exact configured test command, reported the real exit code (0) and a correct summary | ✅ real-time, `log_file` echoed |
 | 2026-07-12 | `codex` | 0.143.0 | **`driver run-stage --role test_implementor`**, CURRENT template | ⚠️ inconclusive — hit this account's codex usage quota mid-run (`"You've hit your usage limit..."`), not a template defect | ✅ real-time and rich right up to the quota cutoff (e.g. `"**Checking tree inspection**"`, `"The contract is very small... I'm checking whether there are any existing test files..."`) — further evidence the flag works, just didn't finish |
+| 2026-07-27 | `claude` | Claude Code 2.1.220 | **`driver review-plan`** (`plan_reviewer`), template above verbatim, against a `plan.md` with 4 deliberately planted defects (a non-deterministic + two-behaviors-in-one AC, a vague untestable AC, an AC naming an error mode absent from `## Interface`, and an AC contradicting the plan's own `## Mode: TDD`) | ✅ `ok:true`, schema-valid `plan-review-result.json` (also independently re-checked with `driver validate-result --type plan_review`), and **content-verified**: `verdict: "needs-revision"` with 6 findings that named all 4 planted defects by AC number plus 2 legitimate bonus findings — one of which caught that the plan's cited reuse file (`src/notification_api.py`) does not exist anywhere in the scratch repo, proving it actually read the repository rather than just the plan text — not a hollow pass | ✅ empty (expected — `> {output_file}` redirect, same "quiet by design" as the reviewer row above) |
 
 Superseded (2026-07-11 → 2026-07-12, kept for context — do not use): the two
 `codex` rows previously here (a standalone json test and a `driver run-stage
