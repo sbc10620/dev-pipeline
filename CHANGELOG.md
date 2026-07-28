@@ -62,6 +62,31 @@ optionally — no existing install or config breaks. Consistent with 7.1.0 (new 
 output field) and 7.4.0 (new `--changed-file`) both being MINOR, while pure-prose releases
 (7.1.1, 7.1.2, 7.3.3) stayed PATCH.
 
+### Post-review corrections
+A second adversarial review (this time of the shipped diff, not the plan) approved the change but
+found five gaps, all fixed here without a version bump — none change driver.py's actual runtime
+behavior:
+- `orchestrator_reminder` was never added to `_STAGE_INPUT_CONTROL`, and nothing asserted its
+  absence from a `driver advance` echo or `stage-input.json` — the load-bearing "never on the
+  echo" invariant had no regression guard. Added the denylist entry and the assertions.
+- The `finalize-stage` reminder test only checked the field was *present*, and only for `tester` —
+  its `run-stage` sibling checks textual equality against the module constant for both `tester`
+  and `reviewer`. Brought it in line.
+- The banned-form example list (`AC1`/`AC2`/`ac_3`, "criterion 1", "requirement 2", "per the
+  contract's Nth item", …) wasn't identical across the three rule sites it was added to —
+  `dp-implementor.md` Rule 9's non-TDD branch was missing "requirement 2", and its Step 5
+  checklist item omitted the "test marker/label" scope Rule 9 itself covers. Made all three sites
+  and both checklists read the same, per `AGENTS.md`'s own cross-file-consistency requirement.
+- That example list read as a bare token ban, which would over-broadly catch a legitimate domain
+  term (e.g. a compliance/requirements-tracing feature the code is actually about, using the same
+  words for an unrelated reason). Added "when they point at the contract's own numbering" to all
+  three sites.
+- `states/test.md`'s new Step 2 line said "even after you performed the tester role yourself as
+  `main-session`," but the failure mode this whole change targets is a `main-session`
+  **implementor** reacting to a later result — after performing the tester role there's no
+  authored code freshly in context to be tempted to fix. Reworded to name the implementor
+  (matching `SKILL.md`'s phrasing) instead of the role that was actually just dispatched.
+
 ## [7.4.0] - 2026-07-27
 
 A user hit a real production incident: during `--resume`, a run's git delta (13 paths) got

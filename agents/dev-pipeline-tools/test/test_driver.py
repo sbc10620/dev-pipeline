@@ -2509,13 +2509,20 @@ class TestStageInputWiring(PipelineTestCase):
         p = self.started(tdd_mode=False)
         p.advance()  # init -> implementation (no iter_dir echoed yet)
         p.write_implementor_result(status="implemented")
-        p.advance()  # implementation -> test  (tester; iter_dir echoed)
+        r = p.advance()  # implementation -> test  (tester; iter_dir echoed)
         si = json.loads((p.run_dir / "iterations" / "0" / "stage-input.json").read_text(encoding="utf-8"))
         self.assertEqual(si["role"], "tester")
         self.assertTrue(si["output_file"].endswith("test-result.json"))
         self.assertIn("build_instruction", si["inputs"])
         self.assertNotIn("directive", si["inputs"])  # control keys excluded
         self.assertNotIn("tester_runners", si["inputs"])  # M1: runner arrays never reach the prompt
+        # 7.5.0: orchestrator_reminder is never echoed by advance and never reaches
+        # a role's own prompt — it rides only on run-stage's/finalize-stage's own
+        # success payload (see _REMINDER_ROLES). This is the load-bearing guard
+        # against the exact leak an earlier plan-level review caught: without it,
+        # a future dest_echoes() change could reintroduce it silently.
+        self.assertNotIn("orchestrator_reminder", si["inputs"])
+        self.assertNotIn("orchestrator_reminder", r.json)
 
     def test_advance_writes_implementor_output_file(self):
         # 6.5.0: implementor (a file role) gets an output_file too, so its prompt
@@ -3345,13 +3352,23 @@ class TestRunnerModes(unittest.TestCase):
         self.assertTrue(r.json["ok"])
         self.assertNotIn("orchestrator_reminder", r.json)
 
-    def test_finalize_stage_carries_orchestrator_reminder_for_tester(self):
-        run_dir, proj, work, sp = self._setup("tester", [{"type": "subagent"}])
-        (work / "tester-output.json").write_text(json.dumps(test_result(status="pass")), encoding="utf-8")
-        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "tester", "--stage-input", str(sp))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(r.json["ok"])
-        self.assertIn("orchestrator_reminder", r.json)
+    def test_finalize_stage_carries_orchestrator_reminder(self):
+        # 7.5.0: finalize-stage's success payload must carry the IDENTICAL
+        # orchestrator_reminder string run-stage's bash path does (SKILL.md and
+        # AGENTS.md both assert textual identity between the two) — not just
+        # "some string is present" — for both roles the field applies to.
+        spec = importlib.util.spec_from_file_location("dp_driver_reminder_finalize", DRIVER)
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+        for role, result in (("tester", test_result(status="pass")),
+                             ("reviewer", review_result(verdict="approve"))):
+            with self.subTest(role=role):
+                run_dir, proj, work, sp = self._setup(role, [{"type": "subagent"}])
+                (work / f"{role}-output.json").write_text(json.dumps(result), encoding="utf-8")
+                r = run_driver("finalize-stage", "--run", str(run_dir), "--role", role, "--stage-input", str(sp))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(r.json["ok"])
+                self.assertEqual(r.json["orchestrator_reminder"], drv._ORCHESTRATOR_REMINDER)
 
     def test_finalize_stage_no_orchestrator_reminder_for_implementor(self):
         run_dir, proj, work, sp = self._setup("implementor", [{"type": "main-session"}], json_role=False)

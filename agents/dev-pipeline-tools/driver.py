@@ -2355,6 +2355,13 @@ _STAGE_INPUT_CONTROL = {
     # is defense-in-depth for a byte-identical re-persist.
     "resumed", "resume_note", "message", "possibly_live",
     "run_dir", "project_dir", "plan_path",
+    # Not currently echoed by dest_echoes()/transition() — orchestrator_reminder
+    # rides only on run-stage's/finalize-stage's success payload (see ROLE_META
+    # users of _REMINDER_ROLES). Listed here anyway as defense-in-depth: this
+    # denylist, not "we just never echo it," is what actually stops a role from
+    # reading an orchestrator-only instruction in its own prompt, so it should
+    # name every key that must never reach one, not rely on the omission holding.
+    "orchestrator_reminder",
 }
 
 

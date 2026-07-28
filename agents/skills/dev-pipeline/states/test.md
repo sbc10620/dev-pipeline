@@ -13,7 +13,7 @@ The advance that landed here echoed `directive: run_tester` and `iter_dir`. The 
   - `ok: true` → a valid result was written; continue to [Step 2] below and call driver advance — do not stop here.
   - `ok: false` → every runner failed to produce a valid result; stop and report the `attempts`. **Do NOT run the build/install/test yourself** (Global Rule 3 — a handoff is a `mode` result, handled by the bullet above, never `ok: false`).
 
-- [Step 2] **A failing `test-result.json` is `driver advance`'s input, not a task for you.** Whatever `test-result.json` says — even after you performed the tester role yourself as `main-session` and have the code fresh in context — do not patch the code or tests by hand. Call driver advance:
+- [Step 2] **A failing `test-result.json` is `driver advance`'s input, not a task for you.** Whatever `test-result.json` says — even after you performed a role yourself as `main-session` earlier in this run (typically the implementor) and have the code fresh in context — do not patch the code or tests by hand. Call driver advance:
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
