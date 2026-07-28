@@ -3286,6 +3286,17 @@ class TestRunnerModes(unittest.TestCase):
         self.assertTrue(pathlib.Path(r.json["system_file"]).exists())
         self.assertIn("absolute project root", pathlib.Path(r.json["user_file"]).read_text(encoding="utf-8"))
         self.assertFalse(stale.exists())  # stale output unlinked; no execution wrote a new one
+        # 7.5.0: the shared base preamble (role-switch + single-role scope) still
+        # applies to a subagent...
+        sys_text = pathlib.Path(r.json["system_file"]).read_text(encoding="utf-8")
+        self.assertIn("acting SOLELY as the dev-pipeline tester", sys_text)
+        self.assertIn("do NOT take on the OTHER pipeline stages", sys_text)
+        # ...but the "return to being the orchestrator / call driver advance" tail
+        # must NOT — a subagent never becomes the orchestrator, so telling it to
+        # would be false and could push it toward driver commands it must not run.
+        self.assertNotIn("you are NOT done for this turn", sys_text)
+        self.assertNotIn("Only `driver advance` decides the next state", sys_text)
+        self.assertNotIn("governs every stage that runs AFTER this one", sys_text)
 
     def test_run_stage_main_session_handoff(self):
         run_dir, proj, work, sp = self._setup("tester", [{"type": "main-session"}])
@@ -3301,6 +3312,55 @@ class TestRunnerModes(unittest.TestCase):
         # 7.1.1: the role's own output must not be mistaken for the run being
         # finished — regression guard for the "declares done without advancing" bug.
         self.assertIn("you are NOT done for this turn", sys_text)
+        # 7.5.0: the persona's main-session-only tail also covers LATER stages of
+        # the run — a main-session implementor must not hand-fix a subsequent
+        # failing test/review result instead of calling `driver advance`.
+        self.assertIn("governs every stage that runs AFTER this one", sys_text)
+
+    def test_run_stage_bash_success_carries_orchestrator_reminder(self):
+        # 7.5.0: tester/reviewer's run-stage success payload carries an advisory
+        # orchestrator_reminder — deliberately NOT on the advance echo, which would
+        # reach the role's own prompt via build_stage_input (see its docstring).
+        spec = importlib.util.spec_from_file_location("dp_driver_reminder_bash", DRIVER)
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+        for role, result in (("tester", test_result(status="pass")),
+                             ("reviewer", review_result(verdict="approve"))):
+            with self.subTest(role=role):
+                run_dir, proj, work, sp = self._setup(role, [
+                    {"type": "bash", "command": "printf '%s' " + shlex.quote(json.dumps(result))
+                     + " > {output_file}", "normalizer": "default"}])
+                r = run_driver("run-stage", "--run", str(run_dir), "--role", role, "--stage-input", str(sp))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(r.json["ok"])
+                self.assertEqual(r.json["orchestrator_reminder"], drv._ORCHESTRATOR_REMINDER)
+
+    def test_run_stage_bash_success_no_orchestrator_reminder_for_implementor(self):
+        run_dir, proj, work, sp = self._setup("implementor", [
+            {"type": "bash", "command": "echo x > {project_root}/made_reminder_check.py && "
+             "echo '{\"status\":\"implemented\",\"summary\":\"stub\"}' > {output_file}"}],
+            json_role=False)
+        r = run_driver("run-stage", "--run", str(run_dir), "--role", "implementor", "--stage-input", str(sp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.json["ok"])
+        self.assertNotIn("orchestrator_reminder", r.json)
+
+    def test_finalize_stage_carries_orchestrator_reminder_for_tester(self):
+        run_dir, proj, work, sp = self._setup("tester", [{"type": "subagent"}])
+        (work / "tester-output.json").write_text(json.dumps(test_result(status="pass")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "tester", "--stage-input", str(sp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.json["ok"])
+        self.assertIn("orchestrator_reminder", r.json)
+
+    def test_finalize_stage_no_orchestrator_reminder_for_implementor(self):
+        run_dir, proj, work, sp = self._setup("implementor", [{"type": "main-session"}], json_role=False)
+        (work / "implementor-output.json").write_text(
+            json.dumps(implementor_result(status="implemented")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "implementor", "--stage-input", str(sp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.json["ok"])
+        self.assertNotIn("orchestrator_reminder", r.json)
 
     def test_finalize_stage_normalizes_fenced_json(self):
         run_dir, proj, work, sp = self._setup("tester", [{"type": "subagent", "normalizer": "default"}])

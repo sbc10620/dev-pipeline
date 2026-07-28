@@ -9,6 +9,59 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.5.0] - 2026-07-28
+
+Two defects reported from real pipeline runs, fixed independently.
+
+**1. `AC` labels leaked into code comments.** 7.3.3 forbade naming a test after its Acceptance
+Criterion number (`AC1`/`AC2`/`ac_3`) — that worked for test *names*, but the model relocated the
+same label into a comment (`# AC1: ...`) instead, since the ban was scoped to names only. Widened
+`dp-test-implementor.md` Rule 7 (+ Step 2.2, the Step 4 checklist) and `dp-implementor.md` Rule 4
+and Rule 9's non-TDD branch (+ the Step 5 checklist) to a positive invariant covering names,
+comments, docstrings, and markers alike, with a non-exhaustive list of the forms to reject (not
+just `AC1`/`AC2`, but "criterion 1", "requirement 2", "per the contract's Nth item", …) — a plain
+blacklist widening would just invite the next relocation. `dp-planner.md`'s own `## Acceptance
+Criteria` / `- [ ] AC1.` plan-template numbering is untouched; that's the intended, sole home for
+the numbering. Prose-only; no driver.py, schema, or test change for this half.
+
+**2. A `main-session` implementor kept acting as the implementor after its turn ended.** With
+`runners.implementor: main-session`, once the tester's failing `test-result.json` or the
+reviewer's blocking findings landed, the host LLM — still holding the code fresh in context —
+patched it directly instead of calling `driver advance`. The rule this violates already existed
+in three places (`SKILL.md` Global Rule 3, the "you are the orchestrator again" paragraph in
+§Role Execution, and the persona preamble's "only `driver advance` decides — never you"), so a
+fourth restatement alone (the same lever 7.1.1 already tried for an adjacent failure, requiring
+7.1.2 to walk back the pressure it created) was treated as necessary but not sufficient. Prose was
+extended anyway — Global Rule 3 and §Role Execution now say explicitly that this also covers every
+LATER stage's result, not just the role's own output, and `states/test.md`/`red_test.md`/
+`review.md` each gained a line at their `driver advance` step — but the actual new lever is
+mechanical: `run-stage`/`finalize-stage`'s success payload for the **tester** and **reviewer**
+roles now carries an advisory `orchestrator_reminder` string, landing in the same turn as the
+result the orchestrator is tempted to react to.
+
+That field deliberately does **not** ride the `driver advance` echo. An early draft did put it
+there, and an adversarial review caught that `build_stage_input` copies every non-control echo key
+into a role's own `stage-input.json`/prompt (`_STAGE_INPUT_CONTROL` is the opt-out list) — echoing
+it at `test`/`review`'s landing would have put an orchestrator-only instruction into the tester's
+and reviewer's own prompts on exactly the states it targets, telling a role to call `driver
+advance` itself. The `run-stage`/`finalize-stage` success payload has neither problem: it's
+emitted after prompt assembly, never persisted to a stage input, and arrives right before the
+decision point instead of a full stage earlier. Scoped to `tester`/`reviewer` only — an
+implementor/test_implementor's `blocked` status already gets an explicit ask-the-user step, and
+`cmd_advance`'s `implementation` branch hard-dies without a valid `implementor-result.json`, so
+skipping `run-stage` there cannot silently advance; `plan_reviewer` is standalone and never calls
+`driver advance` at all. The persona preamble's "return to being the orchestrator / call `driver
+advance`" tail is now built only for `mode == "main-session"` — it was previously shared with
+`subagent`, where it was simply false (a subagent never becomes the orchestrator and must never
+run `driver advance`).
+
+### Versioning note
+MINOR: a new advisory field (`orchestrator_reminder`) on the `tester`/`reviewer` `run-stage`/
+`finalize-stage` success payload, alongside prose-only changes elsewhere. Additive and read
+optionally — no existing install or config breaks. Consistent with 7.1.0 (new `task_summary`
+output field) and 7.4.0 (new `--changed-file`) both being MINOR, while pure-prose releases
+(7.1.1, 7.1.2, 7.3.3) stayed PATCH.
+
 ## [7.4.0] - 2026-07-27
 
 A user hit a real production incident: during `--resume`, a run's git delta (13 paths) got

@@ -31,11 +31,11 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
   - `ok: true` → a valid review result was written; continue to [Step 3] below and call driver advance — do not stop here, even if the review approves (Global Rule 11).
   - `ok: false` → every runner failed to produce a valid result; stop and report the `attempts`.
 
-- [Step 3] Call driver advance. The driver applies the configured gate and, on failure, routes by where the blocking findings point (test files → `test_implementation`; production → `implementation`):
+- [Step 3] **Blocking findings are `driver advance`'s input, not a task for you.** A `needs-revision`/blocking `review-result.json` is not yours to act on directly — not by editing the code, not by editing a test file — no matter how clear the fix looks. Call driver advance. The driver applies the configured gate and, on failure, routes by where the blocking findings point (test files → `test_implementation`; production → `implementation`):
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
-  On a review-failure retry the driver **records the blocking findings to `attempts.md` automatically** (verdict + summary + findings) — you do not log them yourself.
+  On a review-failure retry the driver **records the blocking findings to `attempts.md` automatically** (verdict + summary + findings) — you do not log them yourself, and you do not fix them yourself either; the reported `next_state` is the role the driver is dispatching to fix them.
 
 - [Step 4] Follow `states/<next_state>.md` **as returned by advance** — `states/done.md` if `next_state` is `done` (a passing review is not itself completion; `done.md` still commits, merges/cleans up a worktree, and may run self-evolution), `implementation`/`test_implementation` on a retry, `failed` if exhausted.
 
@@ -45,3 +45,4 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
 - [ ] `run-stage --role reviewer` returned `ok: true` (valid `review-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
 - [ ] (bash runner, host permitting) ran in the background with the runner log checked periodically (a quiet log is expected for some runners, not a hang); relayed to the user only when there was something new to say
 - [ ] `driver advance` called — **even after an approving review, never skipped**; followed the reported `next_state` (the driver auto-recorded any retry findings)
+- [ ] Blocking findings were left for `driver advance` to route, not hand-fixed

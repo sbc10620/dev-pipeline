@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.4.0"
+__version__ = "7.5.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -60,6 +60,30 @@ VALID_SEVERITIES = set(SEVERITY_RANK)
 # a still-running unbounded runner (working-tree corruption), while over-guessing only
 # costs an extra confirmation prompt on a genuinely dead run. See _resume_live_window.
 _RESUME_ASSUMED_UNBOUNDED_RUNNER_SECS = 24 * 60 * 60
+
+# Advisory note attached to a tester/reviewer `run-stage`/`finalize-stage` success
+# payload only (never the advance echo — that would reach the role's own prompt via
+# build_stage_input, see its docstring). It exists to counter a specific failure
+# mode: a `main-session` orchestrator that just performed the implementor role
+# reads a failing test-result.json / blocking review-result.json and, still in
+# "fix it" mode, patches the code itself instead of calling `driver advance`. This
+# is the mechanical half of that fix — SKILL.md Global Rule 3 and the persona
+# preamble below already state the rule in prose (twice); this puts the reminder
+# in the one JSON the orchestrator is guaranteed to read at the exact moment the
+# temptation occurs, without it ever reaching a role's prompt (this payload is
+# never persisted into stage-input.json).
+_ORCHESTRATOR_REMINDER = (
+    "This result is input for `driver advance`, not a task for you: do not fix "
+    "the code, tests, or findings yourself. Call `driver advance` and follow its "
+    "next_state."
+)
+# Scoped to the two roles whose result feeds a pass/fail gate the orchestrator
+# might be tempted to "help" with. implementor/test_implementor are excluded: a
+# blocked status already gets an explicit ask-the-user step (states/implementation.md/
+# test_implementation.md), and cmd_advance's implementation branch hard-dies without
+# a valid implementor-result.json (see its die() call), so skipping run-stage there
+# cannot silently advance. plan_reviewer is excluded: standalone, no run_dir, no advance.
+_REMINDER_ROLES = {"tester", "reviewer"}
 
 
 # ---------------------------------------------------------------------------
@@ -2683,14 +2707,35 @@ def cmd_run_stage(args) -> None:
             "and reviewer roles do that.) Where this note and the role instructions "
             "below seem to differ, the role instructions win for that role's own "
             "work.\n\n"
-            "When you finish this role's own work, you are NOT done for this turn — "
-            "producing this role's output is not a stopping point, even if it looks "
-            "like the task is finished (e.g. an approving review). Return to being "
-            "the orchestrator and complete the state file that dispatched you: its "
-            "result-status check, boundary/manifest steps, and `driver advance`, then "
-            "open whatever `states/<next_state>.md` it returns. Only `driver advance` "
-            "decides the next state — never you.\n\n---\n\n"
         )
+        # The "return to being the orchestrator" tail only makes sense for
+        # main-session: only there does the SAME session that just acted as the
+        # role also own the orchestrator's next steps (advance, opening the next
+        # state file, and — the failure mode this addition targets — reacting to a
+        # LATER stage's result). A subagent's work ends the moment it produces its
+        # output; the DISPATCHING session, not the subagent, returns to being the
+        # orchestrator, so telling a subagent to "return to being the orchestrator"
+        # or call `driver advance` would be false and could push it toward driver
+        # commands it has no business running.
+        if mode == "main-session":
+            persona += (
+                "When you finish this role's own work, you are NOT done for this turn — "
+                "producing this role's output is not a stopping point, even if it looks "
+                "like the task is finished (e.g. an approving review). Return to being "
+                "the orchestrator and complete the state file that dispatched you: its "
+                "result-status check, boundary/manifest steps, and `driver advance`, then "
+                "open whatever `states/<next_state>.md` it returns. Only `driver advance` "
+                "decides the next state — never you.\n\n"
+                "This also governs every stage that runs AFTER this one, for the rest of "
+                "this run: a later stage's result (a failing test run, a reviewer's "
+                "blocking findings, another role's `blocked` status) is input for "
+                "`driver advance` at that point, not a task for you to act on directly — "
+                "even though you have full tool access and just did related work yourself. "
+                "If something needs fixing, `driver advance` routes it to the responsible "
+                "role and you dispatch that role via `run-stage`; you do not edit the code, "
+                "tests, or findings by hand.\n\n"
+            )
+        persona += "---\n\n"
         system_file.write_text(persona + system_text, encoding="utf-8")
         directive = ""
         # json roles get output_file as their PRIMARY (only) result channel;
@@ -2785,9 +2830,12 @@ def cmd_run_stage(args) -> None:
                 problem, exit_code = None, retry_exit
 
         if problem is None:
-            emit({"ok": True, "role": role, "category": meta["category"], "runner": idx,
-                  "used": command, "output_file": str(output_file), "log_file": str(log_path),
-                  "attempts": attempts})
+            payload = {"ok": True, "role": role, "category": meta["category"], "runner": idx,
+                       "used": command, "output_file": str(output_file), "log_file": str(log_path),
+                       "attempts": attempts}
+            if role in _REMINDER_ROLES:
+                payload["orchestrator_reminder"] = _ORCHESTRATOR_REMINDER
+            emit(payload)
             return
         attempts.append({"runner": idx, "exit": exit_code, "problem": problem})
 
@@ -2839,7 +2887,10 @@ def cmd_finalize_stage(args) -> None:
     if problem:
         emit({"ok": False, "role": role, "problem": problem, "output_file": str(output_file)})
         sys.exit(2)
-    emit({"ok": True, "role": role, "category": meta["category"], "output_file": str(output_file)})
+    payload = {"ok": True, "role": role, "category": meta["category"], "output_file": str(output_file)}
+    if role in _REMINDER_ROLES:
+        payload["orchestrator_reminder"] = _ORCHESTRATOR_REMINDER
+    emit(payload)
 
 
 # ---------------------------------------------------------------------------

@@ -13,11 +13,11 @@ The advance that landed here echoed `directive: run_tester` and `iter_dir`. The 
   - `ok: true` → a valid result was written; continue to [Step 2] below and call driver advance — do not stop here.
   - `ok: false` → every runner failed to produce a valid result; stop and report the `attempts`. **Do NOT run the build/install/test yourself** (Global Rule 3 — a handoff is a `mode` result, handled by the bullet above, never `ok: false`).
 
-- [Step 2] Call driver advance:
+- [Step 2] **A failing `test-result.json` is `driver advance`'s input, not a task for you.** Whatever `test-result.json` says — even after you performed the tester role yourself as `main-session` and have the code fresh in context — do not patch the code or tests by hand. Call driver advance:
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
-  On a code-failure retry (`next_state == "implementation"`) the driver **records the failure to `attempts.md` automatically** (`failure_details` + `log_excerpt`) — you do not log it yourself.
+  On a code-failure retry (`next_state == "implementation"`) the driver **records the failure to `attempts.md` automatically** (`failure_details` + `log_excerpt`) — you do not log it yourself, and you do not fix it yourself either; `next_state == "implementation"` means the driver is dispatching the implementor to do that.
 
 - [Step 3] Follow `states/<next_state>.md` (`review` on pass, `implementation` on a code failure, `failed` if exhausted/environment). **A passing test run is not the end** — `review` still has to approve before this run is finished.
 
@@ -25,3 +25,4 @@ The advance that landed here echoed `directive: run_tester` and `iter_dir`. The 
 - [ ] `run-stage --role tester` returned `ok: true` (valid `test-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
 - [ ] (bash runner, host permitting) ran in the background with the runner log checked periodically (a quiet log is expected for some runners, not a hang); relayed to the user only when there was something new to say
 - [ ] `driver advance` called; followed the reported `next_state` (the driver auto-recorded any retry failure)
+- [ ] A failing result was left for `driver advance` to route, not hand-fixed

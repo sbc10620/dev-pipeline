@@ -13,7 +13,7 @@ The advance that landed here echoed `directive: run_tester`, `iter_dir`, and `td
   - `ok: true` → a valid result was written; continue to [Step 2] below and call driver advance — do not stop here (its pass/fail is the driver's to interpret).
   - `ok: false` → every runner failed to produce a valid result (a tooling problem, not a RED/GREEN outcome); stop and report the `attempts`. **Do NOT run the build/install/test yourself** (Global Rule 3 — a handoff is a `mode` result, handled by the bullet above, never `ok: false`).
 
-- [Step 2] Call driver advance:
+- [Step 2] **A RED-not-confirmed result is `driver advance`'s input, not a task for you.** Do not rewrite or strengthen the tests yourself, even if you can see exactly why they passed. Call driver advance:
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
@@ -30,3 +30,4 @@ The advance that landed here echoed `directive: run_tester`, `iter_dir`, and `td
 - [ ] `run-stage --role tester` returned `ok: true` (valid `red-test-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
 - [ ] (bash runner, host permitting) ran in the background with the runner log checked periodically (a quiet log is expected for some runners, not a hang); relayed to the user only when there was something new to say
 - [ ] `driver advance` called; followed the reported `next_state` (the driver auto-recorded any RED-not-confirmed note)
+- [ ] A RED-not-confirmed result was left for `driver advance` to route (to `test_implementation`), not hand-fixed
