@@ -9,6 +9,78 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.5.3] - 2026-07-29
+
+A third adversarial review of the same fix (focused specifically on "does the git behavior
+actually work, no more re-litigating the design") found that 7.5.2 had fixed one *input shape* of
+the destructive revert (`baseline-tree.txt` missing/empty) rather than its *cause*. Reproduced in
+a scratch repo: the baseline tree is a **dangling object** — nothing pins it to a ref, it survives
+only via the index's cache-tree extension, which the role's own `git add` invalidates, so a
+`git gc --prune=now` a `build_instruction` happens to run can prune it. The resulting hash is
+still present, still 40 characters, and still passes 7.5.2's "missing or empty" predicate — but
+`git checkout <hash> -- <p>` then fails because the object doesn't resolve, and the unconditional
+`||` fallback deletes `<p>` regardless. Same user-visible outcome as 7.5.2's incident, different
+root cause: the predicate checked the file's *shape*, never whether the hash actually *resolves*,
+and the fallback branch fired on any `checkout` failure rather than on a confirmed reason.
+
+Separately, the same review found the delta computation itself was still fragile: `{ git diff
+<tree> ...; git ls-files --others ...; } | sort -u > file` is a pipeline, whose exit status is
+only its *last* command's — a failed `diff` (e.g. from that same unresolvable tree) vanishes
+silently, leaving a truncated, untracked-only delta with no error. `resume.md`'s fallback
+predicate ("absent" only) was weaker than the two authoring states' ("missing or empty"), and
+`AGENTS.md` still documented the revert as unconditionally tree-based, contradicting 7.5.2's own
+fix. The revert-and-retry loop these fixes live in had also never been exercised end-to-end by the
+deterministic suite — `e2e_lib.py` still raised immediately on any boundary failure, so all of
+7.5.1's and 7.5.2's actual behavior changes were untested by the harness meant to catch exactly
+this class of regression.
+
+### Fixed
+- **Baseline validation now checks resolvability, not shape.** Both authoring states' Step 4 (and
+  `resume.md`'s recovery) run `git cat-file -t <hash>` and require it to print exactly `tree`
+  before trusting the baseline for either the delta or a revert; anything else — missing, empty,
+  unresolvable, wrong object type — takes the bare-diff/index-relative fallback.
+- **The revert never trusts `checkout`'s exit code alone.** Each violating path is now checked for
+  existence in the baseline tree first (`git cat-file -e <tree>:<p>`); only a confirmed absence
+  removes the path. A `checkout` failure for any *other* reason no longer deletes anything.
+- **The delta's tracked half is now its own command, checked for its own exit status**, before
+  being unioned with the untracked half — a failed `diff` can no longer vanish into a pipeline's
+  swallowed exit code.
+- `resume.md`'s fallback predicate now matches the two authoring states exactly ("missing, empty,
+  unresolvable, or the diff itself failed", not just "absent").
+- `AGENTS.md`'s Change manifest section and runtime layout listing now describe the actual
+  conditional recipe (tree-based only when validated, index-relative on the fallback) instead of
+  the pre-7.5.2 unconditional form.
+- `e2e_lib.py` now genuinely mirrors the revert-and-retry loop (validate → revert via the same
+  existence-check logic → re-run the role once → recompute → re-check), not just an immediate
+  raise on any boundary failure, plus Step 1's exit-status check (a failed `git add -A` must not
+  be silently treated as success).
+- `test_implementation.md`'s Step 3 `blocked` branch now explicitly says to still run the rest of
+  Step 4 (baseline validation, boundary check, manifest), matching `implementation.md` — closing a
+  latent ambiguity where its "empty-delta guard … Otherwise, pass to check-boundary" phrasing could
+  be misread as skipping the boundary check entirely on a `blocked` status.
+- `test_implementation.md`'s retry sentence now explicitly says to recompute
+  `<iter_dir>/changed-paths.txt` (matching `implementation.md`) rather than implying the retry
+  re-checks a stale delta.
+
+### Testing
+Added `test_e2e.py::BaselineValidationTestCase` (direct unit coverage for `_is_valid_tree`,
+including the "syntactically valid but unresolvable" and "resolves but wrong type" cases) and
+`test_e2e.py::test_tdd_run_recovers_from_boundary_violation_via_revert_and_retry`, which drives the
+**actual retry loop** end-to-end through `run_pipeline_to_done` — an implementor whose first
+invocation stages a file under `test_paths`, whose second invocation (the state files' single
+retry) does not, asserting the violation is reverted on disk, absent from the manifest, and the
+legitimate paths from both authoring stages still commit. `BaselineTreeRevertTestCase`'s fixture no
+longer coincides with `HEAD`'s tree (a prior stage's uncommitted output is added before the
+baseline snapshot), so its assertions check content against the baseline blob specifically, not
+"nothing is staged" — which only held by construction in the old fixture. Full suite (250 tests)
+green.
+
+### Versioning note
+PATCH: another real behavior fix (the revert's destructive edge case, the swallowed-exit-status
+gap) alongside prose and test additions — no `driver.py` CLI/schema/config change beyond the
+version bump. Given its own version rather than folded into 7.5.2's entry for the same reason
+7.5.2 got its own: this changes shipped runtime behavior, not just wording or test coverage.
+
 ## [7.5.2] - 2026-07-29
 
 An adversarial review of 7.5.1's shipped diff (not just its plan) caught a real destructive edge

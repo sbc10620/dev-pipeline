@@ -60,6 +60,18 @@ def _git(proj, *args):
     return _run(["git", "-C", str(proj), *args], env=GIT_ENV)
 
 
+def _is_valid_tree(proj, tree_hash):
+    """Mirrors implementation.md/test_implementation.md Step 4's baseline
+    validation: a 40-character value alone doesn't prove the object still
+    resolves — a pruned or otherwise unresolvable tree looks just as valid.
+    `git cat-file -t` must actually print `tree` (see AGENTS.md's Change
+    manifest section, 7.5.3)."""
+    if not tree_hash:
+        return False
+    r = _git(proj, "cat-file", "-t", tree_hash)
+    return r.returncode == 0 and r.stdout.strip() == "tree"
+
+
 def _delta(proj, baseline_tree):
     """This turn's delta: everything that differs from `baseline_tree` (a tree
     object snapshotted by `git write-tree` right after the baseline `git add -A`)
@@ -70,11 +82,39 @@ def _delta(proj, baseline_tree):
     add` (e.g. from inside a build script) — a bare `git diff` (index vs
     worktree) goes blind the moment anything is re-staged, since staged content
     is neither "unstaged" nor "untracked" (see AGENTS.md's Change manifest
-    section, 7.5.1)."""
-    a = _git(proj, "-c", "core.quotePath=false", "diff", baseline_tree,
-             "--name-only", "--relative").stdout.split("\n")
+    section, 7.5.1). `baseline_tree` is None when the caller already
+    determined (via `_is_valid_tree`) that the baseline is unusable — the
+    documented bare-diff fallback, matching the state files' pre-7.5.1 form."""
+    if baseline_tree is not None:
+        a = _git(proj, "-c", "core.quotePath=false", "diff", baseline_tree,
+                 "--name-only", "--relative").stdout.split("\n")
+    else:
+        a = _git(proj, "-c", "core.quotePath=false", "diff",
+                 "--name-only", "--relative").stdout.split("\n")
     b = _git(proj, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").stdout.split("\n")
     return sorted({p for p in a + b if p.strip()})
+
+
+def _revert_violation(proj, baseline_tree, path):
+    """Mirrors the touched_tests/out_of_bounds revert recipe: check whether
+    `path` exists in `baseline_tree` BEFORE deciding how to revert — never
+    rely on `checkout`'s exit code alone. Treating any `checkout` failure as
+    license to delete is exactly what caused two real incidents (CHANGELOG
+    7.5.2, 7.5.3); this never deletes based on a failure, only a confirmed
+    absence. `baseline_tree` is None when the bare-diff fallback was used for
+    the delta too — reverts index-relative instead, which can only ever
+    no-op, never delete an unrelated file."""
+    if baseline_tree is not None:
+        exists = _git(proj, "cat-file", "-e", f"{baseline_tree}:{path}").returncode == 0
+        if exists:
+            _git(proj, "checkout", baseline_tree, "--", path)
+        else:
+            _git(proj, "rm", "-q", "-f", "--cached", "--", path)
+            (proj / path).unlink(missing_ok=True)
+    else:
+        co = _git(proj, "checkout", "--", path)
+        if co.returncode != 0:
+            (proj / path).unlink(missing_ok=True)
 
 
 def _manifest_paths(run_dir):
@@ -189,30 +229,56 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
         iter_dir = adv.get("iter_dir")
 
         if role in ("test_implementor", "implementor"):
-            _git(proj, "add", "-A")                      # boundary/manifest baseline
-            # Snapshot the baseline as a tree object (mirrors implementation.md/
-            # test_implementation.md Step 1) so the Step 4 delta below is immune
-            # to the role re-staging its own edits — see _delta's docstring.
+            # Step 1: stage the baseline and snapshot it as a tree object.
+            # Mirror the state files' exit-status check — a failed `git add -A`
+            # must not be silently treated as success just because a stale
+            # baseline-tree.txt from a previous entry still exists on disk.
+            add_p = _git(proj, "add", "-A")
+            if add_p.returncode != 0:
+                raise PipelineError(f"git add -A failed (Step 1 baseline): {add_p.stdout}\n{add_p.stderr}")
             wt = _git(proj, "write-tree")
-            baseline_tree = wt.stdout.strip()
-            if not baseline_tree:
+            if wt.returncode != 0 or not wt.stdout.strip():
                 raise PipelineError(f"git write-tree produced no hash: {wt.stdout}\n{wt.stderr}")
             baseline_file = pathlib.Path(run_dir) / "baseline-tree.txt"
-            baseline_file.write_text(baseline_tree + "\n", encoding="utf-8")
+            baseline_file.write_text(wt.stdout.strip() + "\n", encoding="utf-8")
+
             _run_stage(driver_path, run_dir, role, iter_dir)
-            # Read the hash back from disk (not the in-memory variable) so the
-            # artifact itself — not just its value — is faithfully mirrored.
-            delta = _delta(proj, baseline_file.read_text(encoding="utf-8").strip())
+
+            def _current_delta():
+                # Read the hash back from disk (not an in-memory variable) so
+                # the artifact itself is faithfully mirrored, and re-validate
+                # it every time — mirrors Step 4's "confirm the baseline
+                # actually resolves" (a 40-character value alone isn't proof).
+                raw = baseline_file.read_text(encoding="utf-8").strip() if baseline_file.exists() else ""
+                bt = raw if _is_valid_tree(proj, raw) else None
+                return bt, _delta(proj, bt)
+
+            baseline_tree, delta = _current_delta()
             # Mirrors states/implementation.md|test_implementation.md Step 4: the
             # delta is written to a scratch file and passed via --changed-file,
             # never through a shell variable (see CHANGELOG 7.4.0) — this also
             # exercises --changed-file itself as part of the deterministic suite.
             changed_file = pathlib.Path(iter_dir) / "changed-paths.txt"
             changed_file.write_text("".join(f"{p}\n" for p in delta), encoding="utf-8")
+
             if state_tdd:                                # boundary check is TDD-only
                 bproc, bj = _driver(driver_path, "check-boundary", "--run", run_dir,
                                     "--role", BOUNDARY_ROLE[role], "--changed-file", str(changed_file))
                 ok = bool(bj and bj.get("ok"))
+                if not ok and bj and bj.get("reason") in ("touched_tests", "out_of_bounds"):
+                    # Mirrors the state files' revert-and-retry: revert each
+                    # violating path (existence-check based, never a blind
+                    # checkout-or-delete — see _revert_violation), re-run the
+                    # role once, recompute the delta, re-check; raise only if
+                    # it's still violating.
+                    for p in bj.get("violating", []):
+                        _revert_violation(proj, baseline_tree, p)
+                    _run_stage(driver_path, run_dir, role, iter_dir)
+                    baseline_tree, delta = _current_delta()
+                    changed_file.write_text("".join(f"{p}\n" for p in delta), encoding="utf-8")
+                    bproc, bj = _driver(driver_path, "check-boundary", "--run", run_dir,
+                                        "--role", BOUNDARY_ROLE[role], "--changed-file", str(changed_file))
+                    ok = bool(bj and bj.get("ok"))
                 boundary.append({"role": role, "ok": ok, "changed": delta})
                 if not ok:
                     raise PipelineError(f"boundary {role} failed: {bproc.stdout}")

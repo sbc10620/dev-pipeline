@@ -66,7 +66,7 @@ class E2ETestCase(unittest.TestCase):
 
     # -- config with dummy runners ----------------------------------------
 
-    def _write_config(self, tdd, stage_impl=False):
+    def _write_config(self, tdd, stage_impl=False, violate_once=False):
         pass_j = self.canned / "pass.json"
         fail_j = self.canned / "fail.json"
         approve_j = self.canned / "approve.json"
@@ -75,6 +75,23 @@ class E2ETestCase(unittest.TestCase):
         # (or the model itself) re-staging mid-turn, which is exactly the
         # scenario the tree-baseline fix (7.5.1) exists to survive.
         impl_stage_cmd = (" && git -C {project_root} add src/impl.txt" if stage_impl else "")
+        # `violate_once`: the implementor's FIRST invocation also creates and
+        # stages a file under test_paths (a boundary violation), but not on
+        # any subsequent invocation — a counter file distinguishes "first
+        # call" from "the state file's single retry" without any driver/
+        # e2e_lib involvement, so this exercises the actual revert-and-retry
+        # loop end-to-end (7.5.2/7.5.3's regression target), not just the
+        # revert mechanics in isolation (see BaselineTreeRevertTestCase).
+        # The counter lives under .dev-pipeline/ (already gitignored, and
+        # excluded from record-changes by its own path regex) so it never
+        # shows up as a spurious untracked path in the delta being tested.
+        violate_cmd = (
+            " && n=$(( $(cat {project_root}/.dev-pipeline/.violate_count 2>/dev/null || echo 0) + 1 )) "
+            "&& echo $n > {project_root}/.dev-pipeline/.violate_count "
+            "&& if [ \"$n\" = \"1\" ]; then mkdir -p {project_root}/tests "
+            "&& printf 'violation\\n' > {project_root}/tests/violation.txt "
+            "&& git -C {project_root} add tests/violation.txt; fi"
+            if violate_once else "")
         cfg = {
             "driver": {"max_test_iteration": 3, "max_review_iteration": 3,
                        "max_test_implementation_iteration": 2, "tdd_mode": tdd,
@@ -95,7 +112,7 @@ class E2ETestCase(unittest.TestCase):
                 # mandatory-since-6.6.0 status JSON to {output_file}.
                 "implementor": [{"type": "bash",
                                  "command": "mkdir -p {project_root}/src && printf 'impl\\n' > {project_root}/src/impl.txt "
-                                            + impl_stage_cmd +
+                                            + impl_stage_cmd + violate_cmd +
                                             " && printf '{\"status\":\"implemented\",\"summary\":\"dummy\"}' > {output_file}"}],
                 "test_implementor": [{"type": "bash",
                                       "command": "mkdir -p {project_root}/tests && printf 'test\\n' > {project_root}/tests/gen.txt "
@@ -124,8 +141,8 @@ class E2ETestCase(unittest.TestCase):
         plan.write_text("\n".join(body), encoding="utf-8")
         return plan
 
-    def _run(self, tdd, stage_impl=False):
-        cfg = self._write_config(tdd, stage_impl=stage_impl)
+    def _run(self, tdd, stage_impl=False, violate_once=False):
+        cfg = self._write_config(tdd, stage_impl=stage_impl, violate_once=violate_once)
         plan = self._write_plan(tdd)
         return e2e_lib.run_pipeline_to_done(
             project_root=self.proj, driver_path=DRIVER,
@@ -191,6 +208,35 @@ class E2ETestCase(unittest.TestCase):
         self.assertEqual(roles["implementor"]["changed"], ["src/impl.txt"])
         # Survives done's `git reset -q` (which drops the baseline git-add-A
         # junk) + manifest-scoped re-stage — the actual user-visible harm.
+        self.assertIsNotNone(s["commit"])
+        self.assertEqual(_committed_files(self.proj), ["src/impl.txt", "tests/gen.txt"])
+
+    def test_tdd_run_recovers_from_boundary_violation_via_revert_and_retry(self):
+        # 7.5.3 regression guard: exercises the ACTUAL revert-and-retry LOOP
+        # end-to-end through run_pipeline_to_done — not just the revert
+        # mechanics in isolation (BaselineTreeRevertTestCase tests those
+        # directly against a scratch repo, but e2e_lib's boundary-failure
+        # branch previously just raised immediately, so the loop itself had
+        # zero coverage even after 7.5.2). The implementor's first invocation
+        # creates and STAGES a file under test_paths (out-of-bounds — the
+        # realistic shape, since it's absent from the baseline tree and must
+        # go through the `_revert_violation` existence-check path, not the
+        # `checkout`-succeeds path); its second invocation (the state files'
+        # single retry) does not repeat the violation.
+        s = self._run(tdd=True, violate_once=True)
+        self.assertEqual(s["final_state"], "done", s)
+        roles = {b["role"]: b for b in s["boundary"]}
+        # The retry converged: boundary ends up ok, and the violating path is
+        # gone from the reported delta (it was reverted, not merely ignored).
+        self.assertTrue(roles["implementor"]["ok"], roles["implementor"])
+        self.assertNotIn("tests/violation.txt", roles["implementor"]["changed"])
+        self.assertEqual(roles["implementor"]["changed"], ["src/impl.txt"])
+        # The revert actually happened on disk, not just in the reported delta.
+        self.assertFalse((self.proj / "tests" / "violation.txt").exists())
+        # The violating path never reached the manifest or the commit; the
+        # legitimate paths from both authoring stages still did.
+        manifest = (pathlib.Path(s["run_dir"]) / "changed-manifest.txt").read_text(encoding="utf-8")
+        self.assertNotIn("tests/violation.txt", manifest)
         self.assertIsNotNone(s["commit"])
         self.assertEqual(_committed_files(self.proj), ["src/impl.txt", "tests/gen.txt"])
 
@@ -281,61 +327,126 @@ class BaselineTreeRevertTestCase(unittest.TestCase):
         _git(self.proj, "add", "-A")
         _git(self.proj, "-c", "user.email=e2e@x", "-c", "user.name=e2e",
              "commit", "-q", "-m", "baseline")
+        # A prior stage's uncommitted, still-untracked output — mirrors the
+        # real flow, where Step 1's `git add -A` absorbs whatever an earlier
+        # stage left in the tree (nothing commits until `done`). This makes
+        # `baseline_tree != HEAD^{tree}`, so an assertion here can't pass
+        # merely because the fixture happened to equal HEAD.
+        (self.proj / "src").mkdir()
+        (self.proj / "src" / "from_earlier_stage.py").write_text("earlier\n", encoding="utf-8")
+        _git(self.proj, "add", "-A")
         # Snapshot the baseline tree exactly as implementation.md Step 1 does.
         wt = subprocess.run(["git", "-C", str(self.proj), "write-tree"],
                             capture_output=True, text=True, env=e2e_lib.GIT_ENV)
         self.baseline_tree = wt.stdout.strip()
         self.assertTrue(self.baseline_tree)
+        head_tree = subprocess.run(["git", "-C", str(self.proj), "rev-parse", "HEAD^{tree}"],
+                                   capture_output=True, text=True, env=e2e_lib.GIT_ENV).stdout.strip()
+        self.assertNotEqual(self.baseline_tree, head_tree)
 
     def tearDown(self):
         self._tmp.cleanup()
 
+    def _blob_at(self, tree, path):
+        """The blob content `path` has inside `tree` (empty string if absent)."""
+        r = subprocess.run(["git", "-C", str(self.proj), "cat-file", "-p", f"{tree}:{path}"],
+                           capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+        return r.stdout if r.returncode == 0 else None
+
+    def _index_blob(self, path):
+        """The blob content currently staged for `path` (empty if unstaged/absent)."""
+        r = subprocess.run(["git", "-C", str(self.proj), "cat-file", "-p", f":{path}"],
+                           capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+        return r.stdout if r.returncode == 0 else None
+
     def _revert(self, path):
         """The exact recipe from implementation.md/test_implementation.md's
-        touched_tests/out_of_bounds bullet, run against `self.baseline_tree`."""
-        co = subprocess.run(["git", "-C", str(self.proj), "checkout",
-                             self.baseline_tree, "--", path],
-                            capture_output=True, text=True, env=e2e_lib.GIT_ENV)
-        if co.returncode != 0:
+        touched_tests/out_of_bounds bullet (7.5.3): check existence in
+        `self.baseline_tree` FIRST — never decide from `checkout`'s exit code
+        alone. Returns whether the path existed in the baseline tree."""
+        exists = subprocess.run(["git", "-C", str(self.proj), "cat-file", "-e",
+                                 f"{self.baseline_tree}:{path}"],
+                                capture_output=True, text=True, env=e2e_lib.GIT_ENV).returncode == 0
+        if exists:
+            subprocess.run(["git", "-C", str(self.proj), "checkout", self.baseline_tree, "--", path],
+                           capture_output=True, text=True, env=e2e_lib.GIT_ENV, check=True)
+        else:
             subprocess.run(["git", "-C", str(self.proj), "rm", "-q", "-f", "--cached", "--", path],
                            capture_output=True, text=True, env=e2e_lib.GIT_ENV)
             (self.proj / path).unlink(missing_ok=True)
-        return co
+        return exists
 
     def test_checkout_branch_restores_modified_and_staged_tracked_file(self):
         # A path PRESENT in the baseline tree: modify it, stage it (simulating
         # the role re-staging its own edit), then revert. `checkout <tree> --`
-        # must succeed and restore BOTH the index and the working tree — a
-        # bare `git checkout -- <p>` would only restore from the index, which
-        # already holds the violating (staged) content, i.e. a no-op.
+        # must succeed and restore BOTH the index and the working tree to the
+        # BASELINE's content specifically — not merely "nothing staged
+        # afterwards" (which would trivially hold if baseline == HEAD, a
+        # simplification this fixture deliberately avoids; see setUp).
         p = "tests/existing.py"
+        baseline_content = self._blob_at(self.baseline_tree, p)
+        self.assertIsNotNone(baseline_content)
         (self.proj / p).write_text("violation\n", encoding="utf-8")
         _git(self.proj, "add", p)
-        co = self._revert(p)
-        self.assertEqual(co.returncode, 0, co.stderr)
-        self.assertEqual((self.proj / p).read_text(encoding="utf-8"), "original\n")
-        self.assertFalse(_git_staged(self.proj, p))
+        existed = self._revert(p)
+        self.assertTrue(existed)
+        self.assertEqual((self.proj / p).read_text(encoding="utf-8"), baseline_content)
+        self.assertEqual(self._index_blob(p), baseline_content)
 
     def test_fallback_branch_removes_created_and_staged_new_file(self):
         # A path ABSENT from the baseline tree: created and staged inside the
-        # turn. `checkout <tree> --` must FAIL (nothing to check out), and the
-        # `||` fallback must remove it from both the index and the working
+        # turn. The existence check must correctly report it absent, and the
+        # removal branch must remove it from both the index and the working
         # tree, leaving no trace — this is the realistic implementor-writes-
         # into-test_paths violation shape.
         p = "tests/new_violation.py"
+        self.assertIsNone(self._blob_at(self.baseline_tree, p))
         (self.proj / p).write_text("violation\n", encoding="utf-8")
         _git(self.proj, "add", p)
-        co = self._revert(p)
-        self.assertNotEqual(co.returncode, 0)  # confirms the fallback branch was actually exercised
+        existed = self._revert(p)
+        self.assertFalse(existed)  # confirms the removal branch was actually exercised
         self.assertFalse((self.proj / p).exists())
-        self.assertFalse(_git_staged(self.proj, p))
+        self.assertIsNone(self._index_blob(p))
         self.assertFalse(_tracked(self.proj, p))
 
 
-def _git_staged(proj, path):
-    r = subprocess.run(["git", "-C", str(proj), "diff", "--cached", "--name-only", "--", path],
-                       capture_output=True, text=True, env=e2e_lib.GIT_ENV)
-    return bool(r.stdout.strip())
+class BaselineValidationTestCase(unittest.TestCase):
+    """7.5.3 regression guard for `e2e_lib._is_valid_tree` — the check that
+    stands between a baseline hash and the destructive revert path. A 40-hex
+    string alone is not sufficient (a pruned or otherwise unresolvable object
+    looks identical); `cat-file -t` must actually resolve it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.proj = pathlib.Path(self._tmp.name)
+        _git(self.proj, "init", "-q")
+        (self.proj / "f.txt").write_text("x\n", encoding="utf-8")
+        _git(self.proj, "add", "-A")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_real_tree_is_valid(self):
+        wt = subprocess.run(["git", "-C", str(self.proj), "write-tree"],
+                            capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+        self.assertTrue(e2e_lib._is_valid_tree(self.proj, wt.stdout.strip()))
+
+    def test_syntactically_plausible_but_nonexistent_hash_is_invalid(self):
+        # 40 hex characters, never written to this repo's object store —
+        # exactly the shape a pruned baseline tree degrades to.
+        self.assertFalse(e2e_lib._is_valid_tree(self.proj, "f" * 40))
+
+    def test_missing_or_empty_value_is_invalid(self):
+        self.assertFalse(e2e_lib._is_valid_tree(self.proj, ""))
+        self.assertFalse(e2e_lib._is_valid_tree(self.proj, None))
+
+    def test_blob_hash_is_not_a_valid_tree(self):
+        # A real, resolvable object — just the wrong TYPE. Confirms the check
+        # is `cat-file -t ... == "tree"`, not merely "does this resolve at all".
+        h = subprocess.run(["git", "-C", str(self.proj), "hash-object", "-w", "f.txt"],
+                           capture_output=True, text=True, env=e2e_lib.GIT_ENV).stdout.strip()
+        self.assertTrue(h)
+        self.assertFalse(e2e_lib._is_valid_tree(self.proj, h))
 
 
 if __name__ == "__main__":
