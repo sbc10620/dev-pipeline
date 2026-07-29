@@ -60,10 +60,19 @@ def _git(proj, *args):
     return _run(["git", "-C", str(proj), *args], env=GIT_ENV)
 
 
-def _delta(proj):
-    """This turn's delta: modified/deleted tracked + new untracked, sorted-unique,
-    project_root-relative — exactly the two commands in implementation.md Step 3."""
-    a = _git(proj, "-c", "core.quotePath=false", "diff", "--name-only", "--relative").stdout.split("\n")
+def _delta(proj, baseline_tree):
+    """This turn's delta: everything that differs from `baseline_tree` (a tree
+    object snapshotted by `git write-tree` right after the baseline `git add -A`)
+    plus new untracked files, sorted-unique, project_root-relative — exactly the
+    two commands in implementation.md/test_implementation.md Step 4. Diffing
+    against a tree-ish (not `--cached`, not the bare index) is what makes this
+    independent of whether the role re-staged its own edits with its own `git
+    add` (e.g. from inside a build script) — a bare `git diff` (index vs
+    worktree) goes blind the moment anything is re-staged, since staged content
+    is neither "unstaged" nor "untracked" (see AGENTS.md's Change manifest
+    section, 7.5.1)."""
+    a = _git(proj, "-c", "core.quotePath=false", "diff", baseline_tree,
+             "--name-only", "--relative").stdout.split("\n")
     b = _git(proj, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").stdout.split("\n")
     return sorted({p for p in a + b if p.strip()})
 
@@ -181,8 +190,19 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
 
         if role in ("test_implementor", "implementor"):
             _git(proj, "add", "-A")                      # boundary/manifest baseline
+            # Snapshot the baseline as a tree object (mirrors implementation.md/
+            # test_implementation.md Step 1) so the Step 4 delta below is immune
+            # to the role re-staging its own edits — see _delta's docstring.
+            wt = _git(proj, "write-tree")
+            baseline_tree = wt.stdout.strip()
+            if not baseline_tree:
+                raise PipelineError(f"git write-tree produced no hash: {wt.stdout}\n{wt.stderr}")
+            baseline_file = pathlib.Path(run_dir) / "baseline-tree.txt"
+            baseline_file.write_text(baseline_tree + "\n", encoding="utf-8")
             _run_stage(driver_path, run_dir, role, iter_dir)
-            delta = _delta(proj)
+            # Read the hash back from disk (not the in-memory variable) so the
+            # artifact itself — not just its value — is faithfully mirrored.
+            delta = _delta(proj, baseline_file.read_text(encoding="utf-8").strip())
             # Mirrors states/implementation.md|test_implementation.md Step 4: the
             # delta is written to a scratch file and passed via --changed-file,
             # never through a shell variable (see CHANGELOG 7.4.0) — this also

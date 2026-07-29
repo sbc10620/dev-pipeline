@@ -9,6 +9,81 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.5.1] - 2026-07-29
+
+A user hit a real incident: an implementor reported `status: "implemented"`, but
+`changed-paths.txt` came up empty, and they found `git add -A` had already run somewhere in the
+role's own turn (its `build_instruction` runs via Bash, and a build script or the model itself can
+run `git add`). `states/implementation.md`/`test_implementation.md` compute the delta as `git diff
+--name-only --relative` (working tree vs the **index** — unstaged only) unioned with `ls-files
+--others --exclude-standard` (untracked only), after Step 1 stages a baseline with `git add -A`.
+The moment anything is re-staged, it is neither unstaged nor untracked, so both halves miss it —
+not merely overlooked but **actively discarded**: `states/done.md` does `git reset -q` ("drops
+the baseline `git add -A` junk") before re-staging only manifest paths, so a staged-but-unrecorded
+change is unstaged again and never committed.
+
+Two alternatives were considered and rejected before landing on the fix, both verified against
+actual git semantics rather than assumed: adding `git diff --cached` (index vs HEAD), and diffing
+against `HEAD` directly. Both fail the same way — nothing commits until `done`, so `HEAD` never
+moves within a run, and either would resurface *everything* staged since the run's true start: a
+prior TDD iteration's still-uncommitted test files (staged by the next `implementation` entry's
+own `git add -A`), pre-run dirty edits, and the `test` state's build caches (whose exclusion is a
+documented invariant — "absorbed and excluded" by the *next* baseline). Concretely, this would
+make the implementor's own delta relist the test author's `tests/gen.txt` from an earlier stage,
+trip a false `touched_tests` boundary violation, and — per the existing revert recipe — delete the
+test author's work. The baseline has to be a per-entry moving floor, not `HEAD`.
+
+**The fix:** each authoring state's Step 1 now follows `git add -A` with `git write-tree`, snapshotting
+a tree object whose hash is written to `<run_dir>/baseline-tree.txt`. Step 4's delta diffs against
+that tree (`git diff "$(cat <run_dir>/baseline-tree.txt)" --name-only --relative`, still unioned
+with `ls-files --others`) — a tree-ish diff without `--cached` shows changes relative to that tree
+**regardless of what is currently staged**, which is the same mechanism `states/review.md` already
+uses via `git diff HEAD` (the repo just never wrote down the general rule, only review.md's
+narrower "untracked-file visibility" rationale, which is why the pattern never propagated to the
+authoring states). `check-boundary`/`record-changes` needed **no changes at all** — confirmed
+fully diff-source-agnostic (pure string/glob operations on a path list).
+
+Two companion fixes were needed to avoid converting a silent-data-loss bug into a new failure
+mode:
+- **The `touched_tests`/`out_of_bounds` revert recipe is now baseline-tree-relative**
+  (`git checkout <tree> -- <p>`, falling back to `rm --cached -f`/`rm -f` for a path absent from
+  the tree). The old index-relative `git checkout -- <p>` silently no-ops on a *staged* violation
+  — it restores index content, which **is** the violating content.
+- **`states/resume.md`'s crash recovery** now reads the same `<run_dir>/baseline-tree.txt` (its
+  own prose was previously built on "the index is the only baseline that survives a crash," which
+  the tree hash equally satisfies). If the file is absent, it falls back to the bare diff and
+  **warns the user recovery may be incomplete**, rather than degrading silently. If present but
+  written by an *earlier* stage (a stale baseline), that's benign, not a hazard: the resulting
+  delta is a superset, and the very next step already subtracts `changed-manifest.txt`, which
+  contains exactly that earlier stage's recorded paths.
+
+The artifact lives at `<run_dir>/baseline-tree.txt`, not `<iter_dir>/`, because `iter_dir` can be
+*reused* across consecutive entries when the driver doesn't bump a retry counter (e.g. a
+`red_confirmed` or `test_author_blocked_on_impl` re-entry into `implementation`) — an
+iter_dir-scoped file would risk reading a stale sibling-state's baseline. `<run_dir>` is where
+this class of run-level bookkeeping already lives (`changed-manifest.txt`, `last-advance.json`).
+Also fixed: an explicit prohibition against "repairing" a missing baseline by re-running Step 1
+after Step 2 has already run — the obvious-looking fix re-baselines over the role's own output and
+erases the delta entirely; the correct fallback is the old bare-diff form, with a warning.
+
+### Testing
+Added `test_e2e.py::test_tdd_run_with_self_staging_implementor`, whose dummy implementor runner
+stages its own edit (standing in for a `build_instruction` or the model doing so). Verified it
+reproduces the bug against the pre-fix `e2e_lib.py` mirror (`changed == []`) before applying the
+fix, and passes after. `e2e_lib.py`'s `_delta()` and baseline-staging call were updated to mirror
+the state files exactly, including writing the tree hash to `<run_dir>/baseline-tree.txt` and
+reading it back from disk (not an in-memory variable), so the artifact itself — not just its
+value — is faithfully mirrored. Full suite (`test_driver.py` + `test_e2e.py`) verified green.
+
+### Versioning note
+PATCH: no `driver.py` CLI, schema, or config change — `check-boundary`/`record-changes` are
+confirmed diff-source-agnostic, so the only `driver.py` edit in this release is the version bump
+itself. Everything else is a `states/*.md` git-choreography fix plus its Python test mirror.
+Consistent with 7.3.3 (PATCH, prose-only-but-behavior-affecting) and 7.3.4 (PATCH, an actual bug
+fix touching `driver.py` + a state file + 4 new tests — a strictly larger blast radius than this
+release). A run resumed from before this fix simply finds no `baseline-tree.txt` and takes the
+documented fallback, which is exactly today's pre-fix behavior — nothing breaks.
+
 ## [7.5.0] - 2026-07-28
 
 Two defects reported from real pipeline runs, fixed independently.

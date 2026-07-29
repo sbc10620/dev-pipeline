@@ -66,10 +66,15 @@ class E2ETestCase(unittest.TestCase):
 
     # -- config with dummy runners ----------------------------------------
 
-    def _write_config(self, tdd):
+    def _write_config(self, tdd, stage_impl=False):
         pass_j = self.canned / "pass.json"
         fail_j = self.canned / "fail.json"
         approve_j = self.canned / "approve.json"
+        # `stage_impl`: the implementor's dummy runner also `git add`s its own
+        # edit before writing the status JSON — simulates a build_instruction
+        # (or the model itself) re-staging mid-turn, which is exactly the
+        # scenario the tree-baseline fix (7.5.1) exists to survive.
+        impl_stage_cmd = (" && git -C {project_root} add src/impl.txt" if stage_impl else "")
         cfg = {
             "driver": {"max_test_iteration": 3, "max_review_iteration": 3,
                        "max_test_implementation_iteration": 2, "tdd_mode": tdd,
@@ -90,7 +95,8 @@ class E2ETestCase(unittest.TestCase):
                 # mandatory-since-6.6.0 status JSON to {output_file}.
                 "implementor": [{"type": "bash",
                                  "command": "mkdir -p {project_root}/src && printf 'impl\\n' > {project_root}/src/impl.txt "
-                                            "&& printf '{\"status\":\"implemented\",\"summary\":\"dummy\"}' > {output_file}"}],
+                                            + impl_stage_cmd +
+                                            " && printf '{\"status\":\"implemented\",\"summary\":\"dummy\"}' > {output_file}"}],
                 "test_implementor": [{"type": "bash",
                                       "command": "mkdir -p {project_root}/tests && printf 'test\\n' > {project_root}/tests/gen.txt "
                                                  "&& printf '{\"status\":\"implemented\",\"summary\":\"dummy\"}' > {output_file}"}],
@@ -118,8 +124,8 @@ class E2ETestCase(unittest.TestCase):
         plan.write_text("\n".join(body), encoding="utf-8")
         return plan
 
-    def _run(self, tdd):
-        cfg = self._write_config(tdd)
+    def _run(self, tdd, stage_impl=False):
+        cfg = self._write_config(tdd, stage_impl=stage_impl)
         plan = self._write_plan(tdd)
         return e2e_lib.run_pipeline_to_done(
             project_root=self.proj, driver_path=DRIVER,
@@ -164,6 +170,29 @@ class E2ETestCase(unittest.TestCase):
         self.assertIsNotNone(s["commit"])
         self.assertEqual(_committed_files(self.proj), ["src/impl.txt"])
         self.assertFalse(_tracked(self.proj, "plan.md"))
+
+    def test_tdd_run_with_self_staging_implementor(self):
+        # 7.5.1 regression guard: the implementor's own runner (standing in for a
+        # build_instruction, or the model itself, running `git add`) stages its
+        # edit before finishing. Against the pre-7.5.1 mirror (a bare index-vs-
+        # worktree diff) this made the delta go BLIND — the path is neither
+        # unstaged nor untracked once staged — producing changed == [] and, if
+        # the empty-delta guard didn't catch it first, a change silently dropped
+        # from the commit (states/done.md resets the index before re-staging
+        # only manifest paths). The tree-baseline fix must see it regardless.
+        s = self._run(tdd=True, stage_impl=True)
+        self.assertEqual(s["final_state"], "done", s)
+        roles = {b["role"]: b for b in s["boundary"]}
+        # No false touched_tests: the implementor's own staged file must not be
+        # confused with the test author's tests/gen.txt from an earlier stage
+        # (this is exactly what a HEAD-scoped or --cached-based alternative
+        # would get wrong — see AGENTS.md's Change manifest section, 7.5.1).
+        self.assertTrue(roles["implementor"]["ok"], roles["implementor"])
+        self.assertEqual(roles["implementor"]["changed"], ["src/impl.txt"])
+        # Survives done's `git reset -q` (which drops the baseline git-add-A
+        # junk) + manifest-scoped re-stage — the actual user-visible harm.
+        self.assertIsNotNone(s["commit"])
+        self.assertEqual(_committed_files(self.proj), ["src/impl.txt", "tests/gen.txt"])
 
 
 class DoneCommitStageFailuresTestCase(unittest.TestCase):
