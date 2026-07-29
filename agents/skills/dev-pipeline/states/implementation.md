@@ -8,7 +8,7 @@ The advance that landed here echoed `directive: run_implementor`, `iter_dir`, `t
   ```bash
   cd <work_root> && git add -A && git write-tree > <run_dir>/baseline-tree.txt
   ```
-  Confirm the file now holds a single 40-character object id. **Never re-run this step once [Step 2] has run** — it would re-baseline over the implementor's own output and erase the delta.
+  **Check this command's own exit status, not just the file's contents.** A failed `git add -A` (e.g. an unreadable file) makes `&&` short-circuit before the redirect, so `git write-tree` never runs — a stale 40-character hash from a *previous* entry survives untouched and looks just as valid as a fresh one. If the exit status is non-zero, **stop and report** rather than proceeding to [Step 2] with a stale or absent baseline. **Never re-run this step once [Step 2] has run** — it would re-baseline over the implementor's own output and erase the delta.
 
 - [Step 2] **Run the implementor:**
   ```bash
@@ -39,12 +39,12 @@ The advance that landed here echoed `directive: run_implementor`, `iter_dir`, `t
     python3 <driver_path> check-boundary --run <run_dir> --role implementation --changed-file <iter_dir>/changed-paths.txt
     ```
     - `ok: true` → proceed (relay any `warnings` to the user — a path containing embedded whitespace, which may mean several paths got concatenated; not fatal, just worth a look).
-    - `ok: false`, `reason: "touched_tests"` → **revert against the baseline tree, not the index** — the implementor may have staged the violation, which makes a bare `git checkout -- <p>` a no-op (it would restore the violating, already-staged content). For each `violating` path `<p>`:
+    - `ok: false`, `reason: "touched_tests"` → **revert the same way you computed the delta above.** If you diffed against the baseline tree (the normal case — Step 1 already stopped on any failure, so a valid baseline tree is guaranteed here), revert against that same tree, not the index: a bare `git checkout -- <p>` would no-op on a violation the implementor staged, restoring the violating, already-staged content. For each `violating` path `<p>`:
       ```bash
-      git -C <work_root> checkout "$(cat <run_dir>/baseline-tree.txt)" -- <p> \
-        || { git -C <work_root> rm -q -f --cached -- <p> 2>/dev/null; rm -f <work_root>/<p>; }
+      git -C <work_root> checkout "$(cat <run_dir>/baseline-tree.txt)" -- "<p>" \
+        || { git -C <work_root> rm -q -f --cached -- "<p>" 2>/dev/null; rm -f "<work_root>/<p>"; }
       ```
-      (the `||` branch handles a path the implementor both created and staged — absent from the baseline tree, so `checkout` fails, and the fallback drops it from the index and the working tree). Then re-run [Step 2] **once**. Re-run the print (overwriting the same file) + check-boundary. If still `touched_tests`, stop and report.
+      The `||` branch is reached whenever `checkout` fails — most commonly a path the implementor both created and staged inside the turn, absent from the baseline tree. **If you instead used the bare-diff fallback above** (baseline file missing or empty), revert with the matching index-relative recipe instead — `git checkout -- "<p>"` for a tracked path, `rm -f "<work_root>/<p>"` for an untracked one — never the tree-based form above, since there is no valid baseline tree to check out against. Then re-run [Step 2] **once**. Re-run the print (overwriting the same file) + check-boundary. If still `touched_tests`, stop and report.
   - **Record the manifest** (both modes) — using the **final, post-revert** file:
     ```bash
     python3 <driver_path> record-changes --run <run_dir> --changed-file <iter_dir>/changed-paths.txt

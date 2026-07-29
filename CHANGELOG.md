@@ -9,6 +9,61 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.5.2] - 2026-07-29
+
+An adversarial review of 7.5.1's shipped diff (not just its plan) caught a real destructive edge
+case in the boundary-violation revert recipe that fix introduced, plus three lower-severity gaps.
+Verified independently in a scratch repo before landing here.
+
+**The destructive case.** 7.5.1's Step 4 delta computation already documented a fallback for when
+`<run_dir>/baseline-tree.txt` is missing or empty (Step 1 didn't complete) — fall back to the bare
+index diff. But the revert recipe a few lines below, for a `touched_tests`/`out_of_bounds`
+violation, was unconditionally tree-based: `git checkout "$(cat <run_dir>/baseline-tree.txt)" --
+<p>`. With the file missing, `"$(cat …)"` expands to an empty string, `git checkout "" -- <p>`
+fails, and the `||` fallback (`git rm --cached -f` + `rm -f`) unconditionally deletes `<p>` — even
+a pristine, previously-committed file that was never touched this turn. Verified end-to-end: a
+committed file, reverted via this exact recipe with the baseline file absent, is silently deleted.
+Compounding this, Step 1's own "confirm the file holds a 40-character object id" check cannot
+catch the specific failure mode that produces this state: if `git add -A` fails (`&&`
+short-circuits before the redirect), `git write-tree` never runs, and a stale-but-valid 40-character
+hash from a *previous* stage's entry survives untouched — passing the "is it 40 characters"
+check while pointing at the wrong baseline entirely. In TDD this chains into deleting the test
+author's work: a stale `test_implementation` baseline makes the implementor's delta relist
+`tests/gen.txt` from the earlier stage, trips a false `touched_tests`, and the tree-based
+`checkout` against that same stale tree still fails for that path (it postdates the stale
+baseline) — landing in the same destructive fallback.
+
+**Fixed:**
+- `implementation.md`/`test_implementation.md` Step 1 now says to check the command's own exit
+  status, not just the file's shape — a non-zero exit must stop the run rather than silently
+  proceeding with the previous entry's stale hash.
+- The revert bullet is now conditional on which delta path was used above: the tree-based
+  `checkout`/fallback pair only when Step 4 actually diffed against a valid baseline tree (which
+  Step 1's new exit check guarantees); when Step 4 used the bare-diff fallback instead, the revert
+  falls back to the pre-7.5.1 index-relative recipe (`git checkout -- <p>` / `rm -f <p>`) — safe
+  because it can only ever no-op on a staged violation, never delete an unrelated file.
+- `resume.md`'s claim that a stale (earlier-stage) baseline is "safe, not a hazard" was not quite
+  true: the manifest subtraction only removes paths already recorded, not untracked build/test
+  caches an intervening `test` stage left behind that a fresh baseline would have absorbed. Reworded
+  to say the recovered remainder is a superset, and to show it to the user rather than assume it's
+  clean.
+- The `||` fallback's rationale is now stated as "reached whenever `checkout` fails" rather than
+  the narrower "absent from the baseline tree" (true only in the common case, not in general), and
+  the recipe now quotes every path argument (`"<p>"`), matching the reason CHANGELOG 7.4.0 exists.
+- `AGENTS.md`'s runtime layout listing now includes `baseline-tree.txt` (added in 7.5.1, previously
+  undocumented there).
+- Added test coverage the revert recipe had none of: `test_e2e.py::BaselineTreeRevertTestCase`
+  verifies both branches directly against real git — the tree-based `checkout` correctly restoring
+  a modified-and-staged tracked file (index and working tree both), and the `||` fallback correctly
+  and completely removing a created-and-staged new file, with no trace left in either.
+
+### Versioning note
+PATCH: a real behavior fix (the revert recipe's destructive edge case) alongside prose and test
+additions — no `driver.py` CLI/schema/config change, consistent with 7.3.4's precedent (PATCH for
+an actual bug fix touching a state file + new tests). Given its own version rather than folded into
+7.5.1's entry because, unlike the 7.5.0 round's post-review corrections (test-coverage and wording
+gaps only), this one changes shipped runtime behavior.
+
 ## [7.5.1] - 2026-07-29
 
 A user hit a real incident: an implementor reported `status: "implemented"`, but

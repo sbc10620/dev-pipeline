@@ -261,5 +261,82 @@ class DoneCommitStageFailuresTestCase(unittest.TestCase):
         self.assertEqual(failures, [])
 
 
+class BaselineTreeRevertTestCase(unittest.TestCase):
+    """7.5.1 regression guard for the boundary-violation revert recipe added to
+    implementation.md/test_implementation.md — verified directly against real
+    git, not through the full pipeline (a fabricated boundary violation isn't
+    reachable through the dummy runners' normal happy path). Exercises the two
+    branches the state files document: `git checkout <baseline-tree> -- <p>`
+    for a path present in the baseline (a pre-existing tracked file modified
+    and staged mid-turn), and the `||` fallback for a path absent from it (a
+    new file created and staged mid-turn) — the realistic implementor-boundary-
+    violation shape a real run would hit."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.proj = pathlib.Path(self._tmp.name)
+        (self.proj / "tests").mkdir()
+        (self.proj / "tests" / "existing.py").write_text("original\n", encoding="utf-8")
+        _git(self.proj, "init", "-q")
+        _git(self.proj, "add", "-A")
+        _git(self.proj, "-c", "user.email=e2e@x", "-c", "user.name=e2e",
+             "commit", "-q", "-m", "baseline")
+        # Snapshot the baseline tree exactly as implementation.md Step 1 does.
+        wt = subprocess.run(["git", "-C", str(self.proj), "write-tree"],
+                            capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+        self.baseline_tree = wt.stdout.strip()
+        self.assertTrue(self.baseline_tree)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _revert(self, path):
+        """The exact recipe from implementation.md/test_implementation.md's
+        touched_tests/out_of_bounds bullet, run against `self.baseline_tree`."""
+        co = subprocess.run(["git", "-C", str(self.proj), "checkout",
+                             self.baseline_tree, "--", path],
+                            capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+        if co.returncode != 0:
+            subprocess.run(["git", "-C", str(self.proj), "rm", "-q", "-f", "--cached", "--", path],
+                           capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+            (self.proj / path).unlink(missing_ok=True)
+        return co
+
+    def test_checkout_branch_restores_modified_and_staged_tracked_file(self):
+        # A path PRESENT in the baseline tree: modify it, stage it (simulating
+        # the role re-staging its own edit), then revert. `checkout <tree> --`
+        # must succeed and restore BOTH the index and the working tree — a
+        # bare `git checkout -- <p>` would only restore from the index, which
+        # already holds the violating (staged) content, i.e. a no-op.
+        p = "tests/existing.py"
+        (self.proj / p).write_text("violation\n", encoding="utf-8")
+        _git(self.proj, "add", p)
+        co = self._revert(p)
+        self.assertEqual(co.returncode, 0, co.stderr)
+        self.assertEqual((self.proj / p).read_text(encoding="utf-8"), "original\n")
+        self.assertFalse(_git_staged(self.proj, p))
+
+    def test_fallback_branch_removes_created_and_staged_new_file(self):
+        # A path ABSENT from the baseline tree: created and staged inside the
+        # turn. `checkout <tree> --` must FAIL (nothing to check out), and the
+        # `||` fallback must remove it from both the index and the working
+        # tree, leaving no trace — this is the realistic implementor-writes-
+        # into-test_paths violation shape.
+        p = "tests/new_violation.py"
+        (self.proj / p).write_text("violation\n", encoding="utf-8")
+        _git(self.proj, "add", p)
+        co = self._revert(p)
+        self.assertNotEqual(co.returncode, 0)  # confirms the fallback branch was actually exercised
+        self.assertFalse((self.proj / p).exists())
+        self.assertFalse(_git_staged(self.proj, p))
+        self.assertFalse(_tracked(self.proj, p))
+
+
+def _git_staged(proj, path):
+    r = subprocess.run(["git", "-C", str(proj), "diff", "--cached", "--name-only", "--", path],
+                       capture_output=True, text=True, env=e2e_lib.GIT_ENV)
+    return bool(r.stdout.strip())
+
+
 if __name__ == "__main__":
     unittest.main()

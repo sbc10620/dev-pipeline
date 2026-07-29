@@ -266,6 +266,7 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 ├── contract.md          # the plan body (whole plan.md), written by init; the contract for test author, implementor + reviewer (TDD: incl. ## Interface)
 ├── attempts.md          # failure log appended by `advance` on every test_implementation/test/review retry; passed to authors
 ├── changed-manifest.txt # files the authoring agents produced (record-changes); commit + review diff use only these
+├── baseline-tree.txt    # (7.5.1) current authoring stage's git write-tree baseline; the delta/revert diff against this, never the index
 ├── last-advance.json    # the most recent advance's full landing echo; `driver resume` replays it to continue an interrupted run
 ├── config.snapshot.json
 └── iterations/<n>/
