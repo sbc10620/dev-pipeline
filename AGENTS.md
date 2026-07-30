@@ -326,16 +326,55 @@ way the SKILL does), and use the standard library only — no LLM/codex invoked:
   — a deterministic full `init → … → done` run via **dummy bash runners** (file roles write
   real files, JSON roles `cat` a canned result), covering the TDD and legacy flows. When you
   change the git choreography in a state file, update `e2e_lib.py` to match.
-- **`e2e_llm.py`** — the same engine wired to real `claude` runners (opt-in; skipped without
-  the CLI on `PATH`).
+- **`test_install.py`** — smoke tests for `install.sh` (file set, `.claude/` mirror fidelity,
+  installed-driver version match, no config created, and idempotency across a second run).
+  Skipped without `bash`. If you add a file to the installed tree, this is what fails.
+- **`test_repo_consistency.py`** — repo invariants nothing else enforces: `__version__` vs the
+  newest `CHANGELOG.md` heading, the `CLAUDE.md → AGENTS.md` symlink, and `install.sh`'s
+  hand-written copy lists vs the actual source tree. It parses `install.sh` textually, so it
+  fails loudly (pointing at the loop it could not find) if the installer is restructured.
+- **`e2e_llm.py`** — the same engine wired to real LLM CLI runners; **not** collected by
+  `unittest` (no `test_` prefix). `DP_E2E_LLM_CLI` picks the CLI (`claude` default, `gemini`),
+  `DP_E2E_LLM_MODEL` overrides the model. Three gates — `DP_E2E_LLM` unset, the CLI missing
+  from `PATH`, or the CLI's API key unset — each **exit 0**, so CI can invoke it
+  unconditionally and have it degrade to a no-op.
 
 After changing `driver.py` or any schema, run:
 
 ```bash
 python3 agents/dev-pipeline-tools/test/test_driver.py
-# or run the whole deterministic suite (test_driver + test_e2e):
+# or run the whole deterministic suite:
 python3 -m unittest discover -s agents/dev-pipeline-tools/test -v
 ```
+
+Use `discover -s <dir>`, never a dotted module path: the package directories contain hyphens
+(`dev-pipeline-tools`), and `test_e2e.py`/`test_install.py` import their siblings as top-level
+modules, which only resolves when discovery puts the test directory on `sys.path`.
+
+## CI/CD
+
+Two workflows, deliberately separated by whether they are deterministic:
+
+- **`.github/workflows/ci.yml`** — on every push to `main` and every pull request. Runs the
+  deterministic suite across Python 3.9–3.13 (3.9 is the floor; PEP 585 generics in
+  runtime-evaluated annotations enforce it in practice) plus `shellcheck`/`bash -n` on
+  `install.sh`. **No install step** — there are no third-party dependencies to install and no
+  lockfile to cache. This is the workflow to gate merges on.
+- **`.github/workflows/e2e-llm.yml`** — `e2e_llm.py` against the real Gemini CLI, weekly plus
+  `workflow_dispatch`. **Never a required check**, and deliberately not triggered by
+  `pull_request`: fork PRs get no secrets (and `pull_request_target` would hand the API key to
+  untrusted code), and a real-LLM failure can be model quality rather than a regression. It
+  defaults to the `notdd` flow — three agentic sessions instead of TDD's five, which matters
+  on a free-tier Flash model that still has to satisfy the result schemas and role boundaries.
+
+The e2e workflow needs a `GEMINI_API_KEY` repository secret; without it the run's third gate
+skips and the job passes. A free Google AI Studio key works, but the tier follows the key's
+**Cloud project**, not the account — a project with billing linked loses the free allowance
+entirely, so create the key in a fresh project with no billing attached. Free-tier prompts may
+be used to improve Google's products; the harness only sends a toy `is_prime` plan and
+dev-pipeline's own (public) role prompts, so **do not reuse this pattern where the target
+repository holds private code**. See `RUNNERS.md` for the gemini command templates — which are
+marked **unverified** until the first green run of this workflow.
 
 ## Schema validation
 

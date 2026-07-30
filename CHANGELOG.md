@@ -9,6 +9,89 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.9.0] - 2026-07-31
+
+This repository had no CI at all — no `.github/` directory, no linter config, no
+automated anything. That was survivable while every check was one command a human
+remembered to run, but two of the things the docs *promise* were never actually
+verified by anything: `install.sh` (269 lines, the entire installation path) had
+zero test coverage, and the release recipe in this file's sibling `AGENTS.md`
+("bump `__version__`, add a CHANGELOG section") had nothing enforcing that the two
+stayed in step. Both are now tests, and both are now run on every push.
+
+**Added — `test_install.py`.** The first coverage `install.sh` has ever had.
+It installs into a throwaway directory and asserts what the installer promises:
+the canonical `.agents/skills/dev-pipeline/` tree is complete (derived from the
+source tree, not hardcoded, so adding a state or schema updates the expectation
+automatically), the `.claude/` mirror is a **real directory** whose contents hash
+identical to the canonical tree (Claude Code's skill discovery won't follow a
+symlink — #14836), the Cline pointer exists, the installed `driver.py --version`
+equals the source `__version__`, and no config is created (the skill bootstraps
+that on first run). Idempotency gets its own class: a second install must
+converge to an identical tree, must not append `.dev-pipeline/` to `.gitignore`
+twice, and must drop a file that a newer release removed — from the `.claude/`
+mirror as well as the canonical tree.
+
+**Added — `test_repo_consistency.py`.** Repo invariants that drift silently and
+are noticed far too late: `__version__` must match the newest `## [X.Y.Z]`
+CHANGELOG heading (nothing checked this before — no test even referenced
+`__version__`), CHANGELOG versions must be unique, `CLAUDE.md` must still be a
+non-dangling symlink to `AGENTS.md`, and `install.sh`'s three hand-written copy
+lists must match the actual source tree. That last check parses `install.sh`
+textually, anchored on each loop's **body** (`src="${SOURCE_SKILL}/states/${f}.md"`)
+rather than on the list itself — deliberately, so it cannot accidentally match the
+unrelated `.claude/agents/` stale-cleanup loop, which names pre-4.0.0 files
+(`dp-spec-author.md`) that intentionally no longer exist.
+
+**Added — `.github/workflows/ci.yml`.** The deterministic suite across Python
+3.9–3.13 on every push to `main` and every pull request, plus `shellcheck` and
+`bash -n` on `install.sh`. There is no install step and no cache: dev-pipeline
+has no third-party dependencies, so there is nothing to install and no lockfile
+to key on. The suite is invoked as `discover -s <dir>` and must stay that way —
+the package directories contain hyphens, so a dotted module path is unimportable,
+and `test_e2e.py`/`test_install.py` import siblings as top-level modules, which
+only resolves when discovery puts the test directory on `sys.path`.
+
+**Changed — `install.sh` quotes `'done'` in the states loop.** `shellcheck`
+reports SC1010 there: the state file named `done` reads as the loop keyword.
+Quoting is shellcheck's own suggested fix and is behaviourally identical (bash
+treats `'done'` as the literal word), so the CI lint job starts green rather than
+starting with a suppression. `test_repo_consistency.py` strips quotes when it
+extracts the list.
+
+**Added — `e2e_llm.py` can drive a second CLI, and gates on the API key.** The
+harness previously hardcoded `claude` runners and gated on two conditions
+(`DP_E2E_LLM` set, `claude` on `PATH`). It now builds runners per CLI —
+`DP_E2E_LLM_CLI` selects `claude` (default, so existing local usage is byte-for-byte
+unchanged) or `gemini`, and `DP_E2E_LLM_MODEL` overrides the model — and adds a
+**third gate**: the selected CLI's API key environment variable being unset also
+skips. All three gates still `return 0`. That third gate is what makes the new
+workflow safe to merge before anyone configures a secret: with no key the job is a
+clean no-op instead of a red build. The gate lives in the harness rather than in
+workflow YAML so the CI-safety property stays in one place, testable locally.
+
+**Added — `.github/workflows/e2e-llm.yml`.** Runs the harness against the real
+Gemini CLI, weekly and on demand. It is **not** a required check and is
+deliberately not triggered by `pull_request`: fork PRs receive no secrets, and
+`pull_request_target` would hand the API key to untrusted code. It defaults to the
+`notdd` flow — three agentic sessions rather than TDD's five, which matters because
+the free Gemini tier covers only Flash/Flash-Lite (Pro left it in April 2026) and a
+weaker model still has to produce schema-valid results and respect the role
+boundaries. A failure there can mean the model had a bad day rather than that
+dev-pipeline regressed, which is exactly why it must not gate merges.
+
+**Added — `RUNNERS.md` gemini templates, explicitly marked unverified.** This file's
+contract is that a **verified** combination has been run end-to-end against the exact
+command shown, so the gemini entries are marked as not meeting that bar and are kept
+out of the verification table, with a note stating precisely what *was* checked (the
+`$(printf …)` substitution reaching the CLI as a single argument, confirmed by
+argument count against a fake `gemini`, and the assembled prompt's header structure)
+and what was not (that the real CLI accepts `--model`/`--yolo`/`-p` as written, that
+its non-interactive stdout is clean enough for the `> {output_file}` strategy, and
+what its log looks like). The first green run of the workflow is what promotes them.
+Note that gemini's `--yolo` is all-or-nothing like cline's `--auto-approve`: a gemini
+tester/reviewer has **no hard read-only sandbox**, accepted here only because the CI
+target is a scratch project in a disposable runner.
 ## [7.8.0] - 2026-07-31
 
 Neither the implementor nor the reviewer had any instruction about performance. Both roles

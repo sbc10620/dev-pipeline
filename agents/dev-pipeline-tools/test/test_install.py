@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""
+Smoke tests for install.sh — the installer had no test coverage at all.
+
+Installs into throwaway directories and asserts what the installer promises:
+the canonical .agents/ tree is complete, the .claude/ mirror is a real copy of
+it, the Cline pointer exists, the installed driver self-reports the source
+version, no config is created, and a second run converges to the same tree
+(the .gitignore append is the classic non-idempotent spot).
+
+Standard library only; no LLM, no network. Needs `bash` and `python3`.
+
+Run:
+    python3 agents/dev-pipeline-tools/test/test_install.py
+    python3 -m unittest discover -s agents/dev-pipeline-tools/test -v
+"""
+
+import hashlib
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_repo_consistency import REPO_ROOT, SOURCE_SKILL, SOURCE_TOOLS, driver_version
+
+INSTALL_SH = REPO_ROOT / "install.sh"
+SKILL_REL = ".agents/skills/dev-pipeline"
+CLAUDE_REL = ".claude/skills/dev-pipeline"
+CLINE_REL = ".clinerules/workflows/dev-pipeline.md"
+
+requires_bash = unittest.skipUnless(shutil.which("bash"), "bash not on PATH")
+
+
+def install(dest):
+    """Run the installer against `dest`; return the CompletedProcess."""
+    return subprocess.run(
+        ["bash", str(INSTALL_SH), str(dest)],
+        capture_output=True, text=True,
+    )
+
+
+def expected_skill_files():
+    """The file set install.sh promises, derived from the source tree rather
+    than hardcoded — so adding a state/schema updates this automatically (and
+    test_repo_consistency.py separately proves install.sh's own list matches)."""
+    files = {"SKILL.md", "driver.py", "config.example.json", "RUNNERS.md"}
+    files |= {f"agents/{p.name}" for p in (SOURCE_SKILL / "agents").glob("dp-*.md")}
+    files |= {f"states/{p.name}" for p in (SOURCE_SKILL / "states").glob("*.md")}
+    files |= {f"schemas/{p.name}" for p in (SOURCE_TOOLS / "schemas").glob("*.json")}
+    return files
+
+
+def tree_digest(root):
+    """Map every file under `root` to its sha256, keyed by relative path."""
+    out = {}
+    for p in sorted(pathlib.Path(root).rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+@requires_bash
+class InstallTestCase(unittest.TestCase):
+    """One install into a pristine directory."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="dp-install-")
+        cls.dest = pathlib.Path(cls._tmp.name)
+        cls.proc = install(cls.dest)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_exits_clean(self):
+        self.assertEqual(0, self.proc.returncode, self.proc.stderr)
+
+    def test_canonical_skill_tree_is_complete(self):
+        skill = self.dest / SKILL_REL
+        missing = sorted(f for f in expected_skill_files() if not (skill / f).is_file())
+        self.assertEqual([], missing)
+
+    def test_claude_mirror_is_a_real_copy(self):
+        claude = self.dest / CLAUDE_REL
+        self.assertTrue(claude.is_dir())
+        self.assertFalse(
+            claude.is_symlink(),
+            "Claude Code skill discovery does not follow a symlinked skill dir (#14836)",
+        )
+        self.assertEqual(tree_digest(self.dest / SKILL_REL), tree_digest(claude))
+
+    def test_cline_pointer_written(self):
+        pointer = self.dest / CLINE_REL
+        self.assertTrue(pointer.is_file())
+        self.assertIn(f"{SKILL_REL}/SKILL.md", pointer.read_text())
+
+    def test_installed_driver_reports_source_version(self):
+        proc = subprocess.run(
+            [sys.executable, str(self.dest / SKILL_REL / "driver.py"), "--version"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(f"dev-pipeline {driver_version()}", proc.stdout.strip())
+
+    def test_does_not_create_the_config(self):
+        """The skill bootstraps it on first run (driver bootstrap-config)."""
+        self.assertFalse((self.dest / ".dev-pipeline" / "dev-pipeline.config.json").exists())
+
+    def test_creates_gitignore_with_runtime_dir(self):
+        lines = (self.dest / ".gitignore").read_text().splitlines()
+        self.assertIn(".dev-pipeline/", lines)
+
+
+@requires_bash
+class IdempotencyTestCase(unittest.TestCase):
+    """Re-running the installer (the upgrade path) must converge."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="dp-install-idem-")
+        self.dest = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def gitignore_entries(self):
+        lines = (self.dest / ".gitignore").read_text().splitlines()
+        return [ln for ln in lines if ln == ".dev-pipeline/"]
+
+    def test_second_run_produces_an_identical_tree(self):
+        self.assertEqual(0, install(self.dest).returncode)
+        first = {rel: tree_digest(self.dest / rel) for rel in (SKILL_REL, CLAUDE_REL)}
+        self.assertEqual(0, install(self.dest).returncode)
+        second = {rel: tree_digest(self.dest / rel) for rel in (SKILL_REL, CLAUDE_REL)}
+        self.assertEqual(first, second)
+
+    def test_gitignore_entry_is_not_duplicated(self):
+        install(self.dest)
+        install(self.dest)
+        self.assertEqual(1, len(self.gitignore_entries()))
+
+    def test_appends_once_to_a_preexisting_gitignore(self):
+        (self.dest / ".gitignore").write_text("node_modules/\n")
+        install(self.dest)
+        install(self.dest)
+        self.assertEqual(1, len(self.gitignore_entries()))
+        self.assertIn("node_modules/", (self.dest / ".gitignore").read_text())
+
+    def test_removes_files_dropped_from_a_newer_release(self):
+        """install.sh rm -rf's the skill tree first, so a stale file from an
+        older install must not survive into the .claude/ mirror either."""
+        install(self.dest)
+        for rel in (SKILL_REL, CLAUDE_REL):
+            (self.dest / rel / "states" / "obsolete.md").write_text("stale\n")
+        install(self.dest)
+        for rel in (SKILL_REL, CLAUDE_REL):
+            with self.subTest(tree=rel):
+                self.assertFalse((self.dest / rel / "states" / "obsolete.md").exists())
+
+
+@requires_bash
+class UsageTestCase(unittest.TestCase):
+    def test_help_exits_zero(self):
+        for arg in ([], ["--help"], ["-h"]):
+            with self.subTest(arg=arg):
+                proc = subprocess.run(
+                    ["bash", str(INSTALL_SH), *arg], capture_output=True, text=True)
+                self.assertEqual(0, proc.returncode)
+                self.assertIn("Usage: bash install.sh", proc.stdout)
+
+    def test_missing_project_dir_fails(self):
+        proc = subprocess.run(
+            ["bash", str(INSTALL_SH), "/nonexistent/dev-pipeline-target"],
+            capture_output=True, text=True)
+        self.assertNotEqual(0, proc.returncode)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

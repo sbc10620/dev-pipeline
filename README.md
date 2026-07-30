@@ -258,17 +258,45 @@ dependencies:
   roles `cat` a canned result), exercising the whole plumbing (run-stage, git delta,
   boundary, manifest, review diff, manifest-scoped commit) for both the TDD and legacy flows.
   Still no LLM.
-- **`e2e_llm.py`** — the same engine wired to **real `claude` runners**; opt-in, needs the CLI
-  on `PATH` (skipped otherwise).
+- **`test_install.py`** — smoke tests for `install.sh`: the canonical `.agents/` tree is
+  complete, the `.claude/` mirror is a real copy of it, the installed driver self-reports
+  the source version, no config is created, and a second run converges (the `.gitignore`
+  append is the classic non-idempotent spot). Needs `bash`.
+- **`test_repo_consistency.py`** — repository invariants that drift silently: `__version__`
+  matches the newest `CHANGELOG.md` entry, `CLAUDE.md` still symlinks to `AGENTS.md`, and
+  `install.sh`'s hand-written copy lists still match the source tree.
+- **`e2e_llm.py`** — the same engine wired to **real LLM CLI runners** (`claude` by default,
+  `gemini` with `DP_E2E_LLM_CLI=gemini`); opt-in, and every gate exits 0, so it is a clean
+  no-op when the CLI or its API key is missing.
 
 ```bash
 python3 agents/dev-pipeline-tools/test/test_driver.py
-# or run the whole (deterministic) suite — test_driver + test_e2e:
+# or run the whole (deterministic) suite:
 python3 -m unittest discover -s agents/dev-pipeline-tools/test -v
 ```
 
-The deterministic suites (`test_driver` + `test_e2e`) do **not** invoke any LLM — they
-verify `driver.py`'s logic and the git choreography in isolation.
+Everything discovered by `unittest` is deterministic and does **not** invoke any LLM — it
+verifies `driver.py`'s logic and the git choreography in isolation. `e2e_llm.py` carries no
+`test_` prefix precisely so discovery never picks it up.
+
+### CI
+
+`.github/workflows/ci.yml` runs the deterministic suite on every push to `main` and every
+pull request, across Python 3.9–3.13, plus `shellcheck`/`bash -n` on `install.sh`. There is
+no install step — dev-pipeline is standard library only.
+
+`.github/workflows/e2e-llm.yml` runs `e2e_llm.py` against the real Gemini CLI, weekly and on
+demand (`workflow_dispatch`). It is **non-blocking by design**: a real-LLM failure can mean
+the model had a bad day rather than that dev-pipeline regressed. To enable it, add a
+`GEMINI_API_KEY` repository secret (Settings → Secrets and variables → Actions); without it
+the job skips cleanly.
+
+> A [Google AI Studio](https://aistudio.google.com/apikey) key is free — but the tier follows
+> the key's **Cloud project**, not your account, and a project with billing linked loses the
+> free allowance entirely. Create the key in a new project with no billing attached. Note
+> also that free-tier prompts may be used to improve Google's products: the harness only ever
+> sends a toy `is_prime` plan and dev-pipeline's own role prompts, both already public, but
+> **do not copy this pattern into a repository with private code.**
 
 ---
 

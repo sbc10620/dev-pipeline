@@ -2,19 +2,28 @@
 """Real-LLM end-to-end harness (manual, on-demand — NOT part of the unittest suite).
 
 Runs a full pipeline through the SAME `e2e_lib.run_pipeline_to_done` engine as
-`test_e2e.py`, but with the **real `claude` runners** from `config.example.json`
-(default `claude -p --model sonnet ...`). It confirms that real LLM runner
-outputs flow through the whole run (init -> ... -> done) and pass the driver's
-validation — a smoke test, not a determinism check. It costs tokens, is
-non-deterministic, and needs the `claude` CLI, so it is gated and never
-collected by `unittest` (no `test_` prefix).
+`test_e2e.py`, but with **real LLM CLI runners** (`claude` by default, `gemini`
+when `DP_E2E_LLM_CLI=gemini`). It confirms that real LLM runner outputs flow
+through the whole run (init -> ... -> done) and pass the driver's validation — a
+smoke test, not a determinism check. It costs tokens, is non-deterministic, and
+needs a CLI on PATH, so it is gated and never collected by `unittest` (no
+`test_` prefix).
 
 Note: this is a *headless mechanical orchestrator* + real runners. It does NOT
 validate the SKILL's own prose orchestration — that is what a host LLM
 (e.g. a subagent) following SKILL.md verifies.
 
+Every gate below exits 0 ("skipped"), so CI can invoke this unconditionally and
+have it degrade to a no-op when the CLI or its API key is absent.
+
 Usage:
     DP_E2E_LLM=1 python3 agents/dev-pipeline-tools/test/e2e_llm.py [tdd|notdd|both]
+    DP_E2E_LLM=1 DP_E2E_LLM_CLI=gemini python3 .../e2e_llm.py notdd
+
+Environment:
+    DP_E2E_LLM        must be set (any truthy value) — the cost gate
+    DP_E2E_LLM_CLI    claude (default) | gemini
+    DP_E2E_LLM_MODEL  override the model passed to the CLI
 """
 import json
 import os
@@ -30,13 +39,51 @@ from test_driver import DRIVER
 EXAMPLE = pathlib.Path(DRIVER).parent / "config.example.json"
 
 # config.example.json ships runners as the 'unconfigured' sentinel (the user picks
-# them via --update-config), so this real-LLM harness defines the concrete claude
-# runners it needs inline.
-CLAUDE_RUNNERS = {
-    "implementor": [{"type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Edit Write Bash"}],
-    "test_implementor": [{"type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Edit Write"}],
-    "tester": [{"type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Bash > {output_file}", "normalizer": "default"}],
-    "reviewer": [{"type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Grep Glob > {output_file}", "normalizer": "default"}],
+# them via --update-config), so this real-LLM harness defines the concrete runners
+# it needs inline. One builder per CLI; see RUNNERS.md for the same templates and
+# their verification status.
+
+
+def claude_runners(model):
+    """claude has a native separate-system-prompt flag, so no concatenation."""
+    def cmd(tools, redirect=""):
+        return ("cat {user_file} | claude -p --model " + model +
+                " --append-system-prompt-file {system_file} --allowedTools " + tools + redirect)
+    return {
+        "implementor":      [{"type": "bash", "command": cmd("Read Edit Write Bash")}],
+        "test_implementor": [{"type": "bash", "command": cmd("Read Edit Write")}],
+        "tester":   [{"type": "bash", "command": cmd("Read Bash", " > {output_file}"), "normalizer": "default"}],
+        "reviewer": [{"type": "bash", "command": cmd("Read Grep Glob", " > {output_file}"), "normalizer": "default"}],
+    }
+
+
+def gemini_runners(model):
+    """gemini has no --append-system-prompt-file, so it uses the same
+    prompt-concatenation convention as codex/cline (RUNNERS.md).
+
+    `--yolo` is all-or-nothing (like cline's --auto-approve): the json roles get
+    NO hard read-only sandbox here. Acceptable for this scratch-project harness;
+    see RUNNERS.md Security before using a gemini reviewer on real code.
+    """
+    prompt = r'''"$(printf '# System Prompt\n\n'; cat {system_file}; printf '\n\n# User Prompt\n\n'; cat {user_file})"'''
+    # `< /dev/null` for the same reason codex needs it: a headless run must not
+    # block on a CLI that reads stdin when it isn't closed.
+    base = "gemini --model " + model + " --yolo -p " + prompt + " < /dev/null"
+    redirected = base + " > {output_file}"
+    return {
+        "implementor":      [{"type": "bash", "command": base}],
+        "test_implementor": [{"type": "bash", "command": base}],
+        "tester":   [{"type": "bash", "command": redirected, "normalizer": "default"}],
+        "reviewer": [{"type": "bash", "command": redirected, "normalizer": "default"}],
+    }
+
+
+# binary that must be on PATH; API key env vars (any one suffices; empty = the CLI
+# carries its own auth, e.g. a `claude` login); default model.
+CLIS = {
+    "claude": {"binary": "claude", "keys": (), "model": "sonnet", "runners": claude_runners},
+    "gemini": {"binary": "gemini", "keys": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+               "model": "gemini-2.5-flash", "runners": gemini_runners},
 }
 
 SRC_INIT = ""
@@ -86,7 +133,7 @@ def _git(proj, *args):
                    capture_output=True, text=True, env=e2e_lib.GIT_ENV)
 
 
-def _setup(root, tdd):
+def _setup(root, tdd, runners):
     proj = root / ("proj-tdd" if tdd else "proj-notdd")
     (proj / "src").mkdir(parents=True)
     (proj / "tests").mkdir(parents=True)
@@ -98,7 +145,7 @@ def _setup(root, tdd):
         (proj / "tests" / "test_math.py").write_text(TEST_SEED)
 
     cfg = json.loads(EXAMPLE.read_text())
-    cfg["runners"] = json.loads(json.dumps(CLAUDE_RUNNERS))  # real sonnet claude runners
+    cfg["runners"] = json.loads(json.dumps(runners))  # real LLM CLI runners
     cfg["driver"]["tdd_mode"] = tdd
     cfg["driver"]["run_self_evolution"] = False
     cfg["llm"]["implementor"]["design_instruction"] = (
@@ -124,10 +171,10 @@ def _setup(root, tdd):
     return proj, plan, cfg_path
 
 
-def _run_one(root, tdd):
+def _run_one(root, tdd, runners, cli):
     label = "TDD" if tdd else "no-TDD"
-    print(f"\n===== real-LLM e2e: {label} =====")
-    proj, plan, cfg = _setup(root, tdd)
+    print(f"\n===== real-LLM e2e: {label} ({cli}) =====")
+    proj, plan, cfg = _setup(root, tdd, runners)
     try:
         s = e2e_lib.run_pipeline_to_done(
             project_root=proj, driver_path=DRIVER, plan_path=plan,
@@ -148,19 +195,33 @@ def _run_one(root, tdd):
 
 
 def main(argv):
-    if not os.environ.get("DP_E2E_LLM"):
-        print("Skipped: set DP_E2E_LLM=1 to run the real-LLM harness (costs tokens).")
-        return 0
-    if shutil.which("claude") is None:
-        print("Skipped: `claude` CLI not on PATH.")
-        return 0
+    cli = os.environ.get("DP_E2E_LLM_CLI", "claude").lower()
+    spec = CLIS.get(cli)
+    if spec is None:
+        print(f"error: DP_E2E_LLM_CLI={cli!r} — choose one of {', '.join(sorted(CLIS))}")
+        return 2
     mode = (argv[1] if len(argv) > 1 else "tdd").lower()
     modes = {"tdd": [True], "notdd": [False], "both": [True, False]}.get(mode)
     if modes is None:
         print(f"usage: {argv[0]} [tdd|notdd|both]")
         return 2
+
+    # Three gates, all exiting 0 so an unconfigured CI job is a clean no-op.
+    if not os.environ.get("DP_E2E_LLM"):
+        print("Skipped: set DP_E2E_LLM=1 to run the real-LLM harness (costs tokens).")
+        return 0
+    if shutil.which(spec["binary"]) is None:
+        print(f"Skipped: `{spec['binary']}` CLI not on PATH.")
+        return 0
+    if spec["keys"] and not any(os.environ.get(k) for k in spec["keys"]):
+        print(f"Skipped: none of {', '.join(spec['keys'])} is set for the {cli} CLI.")
+        return 0
+
+    model = os.environ.get("DP_E2E_LLM_MODEL") or spec["model"]
+    runners = spec["runners"](model)
+    print(f"CLI={cli} model={model} mode={mode}")
     d = tempfile.mkdtemp(prefix="dp-e2e-llm-")
-    results = [_run_one(pathlib.Path(d), tdd) for tdd in modes]
+    results = [_run_one(pathlib.Path(d), tdd, runners, cli) for tdd in modes]
     ok = all(results)
     if ok:
         shutil.rmtree(d, ignore_errors=True)

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 is the documented floor (AGENTS.md) and is enforced in practice by
+        # PEP 585 builtin generics in runtime-evaluated annotations in driver.py.
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # No install step on purpose: dev-pipeline is standard library only, so
+      # there is nothing to pip install and no lockfile to cache.
+      - name: Run the deterministic suite
+        # Must be `discover -s <dir>`: the package path contains hyphens, so
+        # `-m unittest agents.dev-pipeline-tools...` is unimportable, and
+        # test_e2e.py imports e2e_lib as a top-level module, which only resolves
+        # when discovery puts the test directory on sys.path.
+        run: python3 -m unittest discover -s agents/dev-pipeline-tools/test -v
+
+  lint-shell:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: bash -n install.sh
+
+      - name: shellcheck
+        run: shellcheck install.sh

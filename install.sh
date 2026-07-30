@@ -100,7 +100,8 @@ cp "${SOURCE_SKILL}/SKILL.md" "${SKILLS_DST}/SKILL.md"
 echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/SKILL.md"
 
 # Copy per-state orchestration files (the SKILL reads states/<state>.md per transition)
-for f in resume update_config planning plan_review init test_implementation red_test implementation test review done failed; do
+# 'done' is quoted so shellcheck reads it as a list item, not the loop keyword (SC1010).
+for f in resume update_config planning plan_review init test_implementation red_test implementation test review 'done' failed; do
   src="${SOURCE_SKILL}/states/${f}.md"
   if [[ ! -f "$src" ]]; then
     echo "[dev-pipeline] ERROR: Source file not found: ${src}"
