@@ -40,13 +40,15 @@ Four layers now guard against this, in order of how much they can actually judge
    handler"), and a stated decision ("we decided to raise ValueError") are legitimate plan prose
    and are excluded on purpose, since a noisy scanner either gets ignored or, worse, prompts a
    rewrite of good prose just to silence it. It is **advisory only, never fatal** — surfaced as a
-   `[dev-pipeline] Plan body warnings (advisory, not blocking):` stderr block plus a
-   `plan_warnings` key in `validate-config`'s and `init`'s success output — and a clean scan is
-   never evidence of self-containment; layers 1–3 are the real gate. It is wired into both
+   `[dev-pipeline] Plan body warnings (advisory, not blocking):` stderr block, plus a
+   `plan_warnings` key in `validate-config`'s success output (at `init` the block is stderr-only —
+   its emit payload and state echo are deliberately unchanged) — and a clean scan is never
+   evidence of self-containment; layers 1–3 are the real gate. It is wired into both
    `validate-config --plan` (the session that just wrote the plan) and `init` itself, since
    `validate-config --plan` is only ever invoked from `states/planning.md` — without the `init`
    hook the warning would never reach the one scenario that actually motivated it, a cold
-   `--plan <path>` re-run in a different session.
+   `--plan <path>` re-run in a different session; `states/init.md` now tells the orchestrator to
+   surface that block to the user verbatim when present.
 
 ## [7.5.3] - 2026-07-29
 

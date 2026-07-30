@@ -9,8 +9,9 @@
   ```bash
   python3 <driver_path> validate-config --config <project_root>/.dev-pipeline/dev-pipeline.config.json --plan <plan_path>
   ```
-  (This also validates `config.json` as-is; if the config is still incomplete that is expected — the config gate runs `states/update_config.md` next.) Two distinct kinds of output:
-  - `[dev-pipeline] Config validation FAILED:` (includes `plan body: missing required section: …`) → **bounded repair loop:** read the errors, revise `plan.md` (follow `dp-planner.md`) to fix exactly those, and re-run. After **3** attempts without success, **stop** and ask the user.
+  (This also validates `config.json` as-is — at this point in the flow it is normal for the config to still be incomplete, since the config gate runs `states/update_config.md` next; do **not** treat an unconfigured-runner/placeholder error as a plan problem.) Three distinct kinds of output:
+  - Under `[dev-pipeline] Config validation FAILED:`, only the lines prefixed `plan body: …` (e.g. `plan body: missing required section: …`) are about the plan → **bounded repair loop:** read exactly those lines, revise `plan.md` (follow `dp-planner.md`) to fix them, and re-run. After **3** attempts without success, **stop** and ask the user.
+  - Any other line under that same header (an unconfigured runner, a placeholder instruction) is a **config** problem, not a plan problem — expected here, and never a reason to revise `plan.md`; the config gate resolves it next.
   - `[dev-pipeline] Plan body warnings (advisory, not blocking):` (also mirrored in the success JSON's `plan_warnings`) → **not** a repair-loop trigger; handled in [Step 3] below.
 
 - [Step 3] **Cold-read self-containment pass.** Re-read the finished `plan.md` **from disk** (not from memory — memory is contaminated by this conversation).

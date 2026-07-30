@@ -741,13 +741,27 @@ def validate_plan_body(body: str, tdd_mode: bool) -> list:
 CONVERSATION_DEIXIS = [
     (re.compile(r"\bas (?:we |you |i )?(?:discussed|agreed)\b(?!\s+(?:above|below|earlier|previously))", re.I),
      "points outside the plan; state the fact in the body instead"),
-    (re.compile(r"\b(?:you|we) (?:mentioned|said|asked|pasted|shared|showed)\b", re.I),
+    # "we mentioned/said/pasted" is common in domain prose too ("we said above",
+    # a legitimate intra-document backreference) — the lookahead excludes it, same
+    # as the discussed/agreed pattern above.
+    (re.compile(r"\b(?:you|we) (?:mentioned|said|pasted)\b(?!\s+(?:above|below|earlier|previously))", re.I),
+     "points outside the plan; state the fact in the body instead"),
+    # "asked/shared/showed" dropped for "we" entirely: "we asked the service for a
+    # token" / "we showed the layout in the tree above" / "the parser we shared
+    # between the CLI and the API" are all real domain sentences, not deixis.
+    (re.compile(r"\byou (?:asked|shared|showed)\b", re.I),
      "points outside the plan; state the fact in the body instead"),
     (re.compile(r"\bper (?:your|our) (?:message|request|instruction|note)\b", re.I),
      "points outside the plan; state the fact in the body instead"),
-    (re.compile(r"\bthe (?:error|log|output|snippet|traceback|stack trace) you\b", re.I),
+    # Requires a communicative verb after "you", not just any second-person
+    # sentence about output ("the error you get for n<0" must NOT match).
+    (re.compile(r"\bthe (?:error|log|output|snippet|traceback|stack trace) you (?:pasted|shared|sent|posted|showed)\b", re.I),
      "points outside the plan; reproduce the content in the body instead"),
-    (re.compile(r"\byour (?:message|request)\b", re.I),
+    # "request" dropped: it's an overloaded technical noun ("request timeout",
+    # "request body/header/queue") and "your request <noun>" reads as a compound
+    # term, not a reference to something the user asked for. "message" alone
+    # carries far less of that risk.
+    (re.compile(r"\byour message\b", re.I),
      "addresses the user directly; state the requirement in the body instead"),
 ]
 
@@ -756,7 +770,8 @@ def scan_plan_conversation_refs(body: str) -> list:
     """Warn (never fail) on phrases that point at the planning conversation instead
     of stating the fact in the plan body. Code fences are blanked first via
     `_strip_code_fences` (1:1 line count preserved), so line numbers below line up
-    with the original file."""
+    with the original file. A per-line smell test, not a parser: inline code
+    spans are not stripped, and a phrase wrapped across two lines is not matched."""
     scan = _strip_code_fences(body)
     warnings = []
     for lineno, line in enumerate(scan.splitlines(), start=1):
@@ -912,6 +927,18 @@ def cmd_init(args) -> None:
                          "(run /dev-pipeline --update-config) and retry.\n")
         sys.exit(1)
 
+    # Advisory only — never blocks run creation, and computed/printed BEFORE the
+    # fatal body-problems check below (same order as cmd_validate_config) so a
+    # plan that is both missing a section AND carries a deixis phrase shows both.
+    # This is the one place a warning reaches a plan re-run days later in a fresh
+    # session (`--plan <path>` never goes through `validate-config`);
+    # `states/planning.md`'s cold-read pass is the only other place it's seen.
+    plan_warnings = scan_plan_conversation_refs(body)
+    if plan_warnings:
+        sys.stderr.write("[dev-pipeline] Plan body warnings (advisory, not blocking):\n")
+        for w in plan_warnings:
+            sys.stderr.write(f"  - {w}\n")
+
     body_problems = validate_plan_body(body, tdd_mode)
     if body_problems:
         sys.stderr.write("[dev-pipeline] Plan body is not a usable contract:\n")
@@ -920,16 +947,6 @@ def cmd_init(args) -> None:
         req = "Requirements, Acceptance Criteria" + (", Interface" if tdd_mode else "")
         sys.stderr.write(f"\nThe plan body needs the required sections with real content ({req}).\n")
         sys.exit(1)
-
-    # Advisory only — never blocks run creation. This is the one place a warning
-    # reaches a plan re-run days later in a fresh session (`--plan <path>` never
-    # goes through `validate-config`); `states/planning.md`'s cold-read pass is
-    # the only other place it's ever seen.
-    plan_warnings = scan_plan_conversation_refs(body)
-    if plan_warnings:
-        sys.stderr.write("[dev-pipeline] Plan body warnings (advisory, not blocking):\n")
-        for w in plan_warnings:
-            sys.stderr.write(f"  - {w}\n")
 
     # --- All checks passed; now create the run on disk. ---
     project_dir = pathlib.Path(args.project).resolve() if args.project else pathlib.Path(".").resolve()

@@ -3137,6 +3137,24 @@ class TestPlanBody(PipelineTestCase):
         self.assertIn("as we discussed", r.stderr.lower())
         self.assertTrue(r.json["plan_warnings"])
 
+    def test_warnings_print_even_when_config_validation_fails(self):
+        # The normal states/planning.md Step 2 case: the config is still
+        # unconfigured (exit 1, config-only errors), but the plan-body advisory
+        # block must already have reached stderr — it must not be gated behind
+        # the config-errors check.
+        proj = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proj, ignore_errors=True)
+        run_driver("bootstrap-config", "--project", str(proj))
+        cfg_path = proj / ".dev-pipeline" / "dev-pipeline.config.json"
+        dirty = proj / "dirty.md"
+        dirty.write_text(plan_body(False) + "\nYou mentioned this needs retries.\n",
+                          encoding="utf-8")
+        r = run_driver("validate-config", "--config", str(cfg_path), "--plan", str(dirty))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not configured yet", r.stderr)
+        self.assertIn("Plan body warnings (advisory, not blocking)", r.stderr)
+        self.assertIn("you mentioned", r.stderr.lower())
+
     def _load_driver_module(self, name):
         spec = importlib.util.spec_from_file_location(name, DRIVER)
         drv = importlib.util.module_from_spec(spec)
@@ -3160,6 +3178,17 @@ class TestPlanBody(PipelineTestCase):
             "The attached handler processes each event.",
             "We decided to raise ValueError instead of returning None.",
             "This runs in this session only during planning.",
+            # The negative lookahead on "as (discussed|agreed)" specifically:
+            "As discussed above, the cap is 3.",
+            "As we agreed earlier, retries are bounded.",
+            # Domain sentences using the SAME verbs as the deixis patterns, just
+            # with a subject/object other than the planning conversation.
+            "Reuse: the parser we shared between the CLI and the API.",
+            "We showed the file layout in the tree above.",
+            "We asked the service for a token.",
+            "We said above that retries are capped.",
+            "- [ ] AC1. The error you get for n<0 is `ValueError`.",
+            "Constraints: honor your request timeout setting.",
         ]
         for line in clean:
             self.assertEqual(drv.scan_plan_conversation_refs(line), [],
@@ -3200,6 +3229,22 @@ class TestPlanBody(PipelineTestCase):
         self.assertIn("Plan body warnings (advisory, not blocking)", proc.stderr)
         self.assertIsNotNone(proc.json)
         self.assertIn("run_dir", proc.json)
+
+    def test_init_prints_warnings_before_fatal_body_problems(self):
+        # A plan that is BOTH missing a required section AND carries a deixis
+        # phrase must show the advisory block before the fatal one — same
+        # ordering as cmd_validate_config, so nothing is silently dropped when
+        # init rejects the run.
+        p = self.make_pipeline(tdd_mode=False)
+        broken = "# Plan: Test\n\n## Requirements\n- R1. do the thing\n\nAs we discussed, skip the AC section.\n"
+        proc = p.init(plan_text=broken, expect_success=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Plan body warnings (advisory, not blocking)", proc.stderr)
+        self.assertIn("as we discussed", proc.stderr.lower())
+        self.assertIn("Plan body is not a usable contract", proc.stderr)
+        warn_pos = proc.stderr.index("Plan body warnings")
+        fatal_pos = proc.stderr.index("Plan body is not a usable contract")
+        self.assertLess(warn_pos, fatal_pos)
 
     def test_old_config_with_spec_author_runner_rejected(self):
         cfg = valid_config()
