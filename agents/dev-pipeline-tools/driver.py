@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.5.3"
+__version__ = "7.6.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -728,6 +728,45 @@ def validate_plan_body(body: str, tdd_mode: bool) -> list:
     return problems
 
 
+# Lexical smell test, NOT a semantic one. The driver never saw the planning
+# conversation, so it cannot know which facts came from it — it can only spot the
+# few English phrases that point *out of the document*. Advisory only: never
+# fatal, and a clean scan is NOT evidence the plan is self-contained
+# (dp-planner.md Rule 9 + states/planning.md's cold-read pass are the real gate).
+# Deliberately narrow: an intra-document backreference ("as described above"),
+# domain vocabulary ("the attached handler", "in this session"), and a stated
+# decision ("we decided to raise ValueError") are legitimate plan prose and must
+# NOT be flagged — a noisy scanner gets ignored, or worse, prompts a rewrite of
+# good prose just to silence it.
+CONVERSATION_DEIXIS = [
+    (re.compile(r"\bas (?:we |you |i )?(?:discussed|agreed)\b(?!\s+(?:above|below|earlier|previously))", re.I),
+     "points outside the plan; state the fact in the body instead"),
+    (re.compile(r"\b(?:you|we) (?:mentioned|said|asked|pasted|shared|showed)\b", re.I),
+     "points outside the plan; state the fact in the body instead"),
+    (re.compile(r"\bper (?:your|our) (?:message|request|instruction|note)\b", re.I),
+     "points outside the plan; state the fact in the body instead"),
+    (re.compile(r"\bthe (?:error|log|output|snippet|traceback|stack trace) you\b", re.I),
+     "points outside the plan; reproduce the content in the body instead"),
+    (re.compile(r"\byour (?:message|request)\b", re.I),
+     "addresses the user directly; state the requirement in the body instead"),
+]
+
+
+def scan_plan_conversation_refs(body: str) -> list:
+    """Warn (never fail) on phrases that point at the planning conversation instead
+    of stating the fact in the plan body. Code fences are blanked first via
+    `_strip_code_fences` (1:1 line count preserved), so line numbers below line up
+    with the original file."""
+    scan = _strip_code_fences(body)
+    warnings = []
+    for lineno, line in enumerate(scan.splitlines(), start=1):
+        for pattern, hint in CONVERSATION_DEIXIS:
+            m = pattern.search(line)
+            if m:
+                warnings.append(f'line {lineno}: "{m.group(0)}" — {hint}')
+    return warnings
+
+
 # ---------------------------------------------------------------------------
 # State management
 # ---------------------------------------------------------------------------
@@ -881,6 +920,16 @@ def cmd_init(args) -> None:
         req = "Requirements, Acceptance Criteria" + (", Interface" if tdd_mode else "")
         sys.stderr.write(f"\nThe plan body needs the required sections with real content ({req}).\n")
         sys.exit(1)
+
+    # Advisory only — never blocks run creation. This is the one place a warning
+    # reaches a plan re-run days later in a fresh session (`--plan <path>` never
+    # goes through `validate-config`); `states/planning.md`'s cold-read pass is
+    # the only other place it's ever seen.
+    plan_warnings = scan_plan_conversation_refs(body)
+    if plan_warnings:
+        sys.stderr.write("[dev-pipeline] Plan body warnings (advisory, not blocking):\n")
+        for w in plan_warnings:
+            sys.stderr.write(f"  - {w}\n")
 
     # --- All checks passed; now create the run on disk. ---
     project_dir = pathlib.Path(args.project).resolve() if args.project else pathlib.Path(".").resolve()
@@ -2069,15 +2118,25 @@ def cmd_validate_config(args) -> None:
             die(f"Plan file not found: {pp}")
         body = pp.read_text(encoding="utf-8")
     errors = validate_config_data(cfg)
+    plan_warnings = []
     if body is not None:
         errors += [f"plan body: {p}" for p in validate_plan_body(body, effective_tdd_mode(cfg))]
+        plan_warnings = scan_plan_conversation_refs(body)
+    # Advisory only — printed regardless of `errors` below (including when the
+    # config is still incomplete, the normal state for states/planning.md's Step
+    # 2 call) so states/planning.md's Step 3 cold-read pass always sees it.
+    if plan_warnings:
+        sys.stderr.write("[dev-pipeline] Plan body warnings (advisory, not blocking):\n")
+        for w in plan_warnings:
+            sys.stderr.write(f"  - {w}\n")
     if errors:
         sys.stderr.write("[dev-pipeline] Config validation FAILED:\n")
         for e in errors:
             sys.stderr.write(f"  - {e}\n")
         sys.exit(1)
     emit({"valid": True, "config": str(config_path),
-          "plan": str(pathlib.Path(plan_path).resolve()) if plan_path else None})
+          "plan": str(pathlib.Path(plan_path).resolve()) if plan_path else None,
+          "plan_warnings": plan_warnings})
 
 
 # ---------------------------------------------------------------------------

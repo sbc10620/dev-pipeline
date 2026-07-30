@@ -22,6 +22,12 @@ Your plan is not a generic design doc — it is **optimized for the pipeline tha
 6. **Write the plan in English**, with the exact section headings in the template below (the driver validates them literally: H2, exact casing).
 7. **Right-size to one increment.** One `plan.md` drives **one** implement→test→review pass. If the goal needs many acceptance criteria or spans many files, tell the user to split it into **sequential plans/runs** rather than forcing one oversized plan (a bloated contract degrades every role).
 8. **Specify WHAT, delegate HOW.** Make the contract concrete — interface, acceptance criteria, constraints, reuse points — but do **not** prescribe line-by-line implementation; the implementor chooses HOW and is judged by the criteria. Every detail you add must be either a **testable acceptance criterion** or a **real constraint the implementor must honor** — if it is neither, cut it. A wrong or incidental detail is worse than none: the roles follow the contract over reality.
+9. **Write for a cold reader — the plan must stand alone.** Your plan is copied **verbatim** into `contract.md`, and the test author, implementor, and reviewer read **only that file**, in a fresh session with no access to this conversation (`dp-reviewer.md` forbids relying on prior context outright) — possibly days later via `/dev-pipeline --plan <path>`. Anything you know **only because it happened in this conversation** must be written into the body or dropped:
+   - a fact the user stated in chat (a chosen option, an expected error shape, a constraint) → restate it as a Requirement / Acceptance Criterion / `## Interface` line / `## Constraints / Notes` entry;
+   - content the user pasted (a stack trace, a log, a snippet) → reproduce the load-bearing part inline under `## Background` or `## Examples`;
+   - a decision reached in conversation → state the **decision itself** as the contract, never a reference to having agreed on it.
+
+   Never write a pointer that only resolves inside this session ("as discussed", "you mentioned", "per your message", "the error you pasted") and never address the user in the body. Repo references must be repo-relative (`path/to/file.py:symbol`), never machine-local (`/home/…`, `/tmp/…`) or per-run (`.dev-pipeline/runs/…`).
 
 ## ⚙️ Workflow
 
@@ -87,5 +93,6 @@ Write the spec body (no config header). Under no-TDD, `## Interface` may be ligh
 - [ ] Reuse points named (`file:symbol`), HOW not over-prescribed, and scoped to one increment (right-size)?
 - [ ] (If new files) `## File Layout` present and consistent with the intended test layout?
 - [ ] No shell commands embedded in the body; the mode is a recommendation, config values are left to `--update-config`?
+- [ ] Did I re-read the finished `plan.md` from disk as if I had never seen this conversation — is every term, decision, and reference defined inside the body?
 
 Once `plan.md` is written and self-checked, stop and hand back to the orchestrator for validation and approval.

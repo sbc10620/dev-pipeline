@@ -9,19 +9,27 @@
   ```bash
   python3 <driver_path> validate-config --config <project_root>/.dev-pipeline/dev-pipeline.config.json --plan <plan_path>
   ```
-  (This also validates `config.json` as-is; if the config is still incomplete that is expected — the config gate runs `states/update_config.md` next. Read the output for **plan-body** problems specifically.)
-  - Body problems reported → **bounded repair loop:** read the errors, revise `plan.md` (follow `dp-planner.md`) to fix exactly those, and re-run. After **3** attempts without success, **stop** and ask the user.
+  (This also validates `config.json` as-is; if the config is still incomplete that is expected — the config gate runs `states/update_config.md` next.) Two distinct kinds of output:
+  - `[dev-pipeline] Config validation FAILED:` (includes `plan body: missing required section: …`) → **bounded repair loop:** read the errors, revise `plan.md` (follow `dp-planner.md`) to fix exactly those, and re-run. After **3** attempts without success, **stop** and ask the user.
+  - `[dev-pipeline] Plan body warnings (advisory, not blocking):` (also mirrored in the success JSON's `plan_warnings`) → **not** a repair-loop trigger; handled in [Step 3] below.
 
-- [Step 3] **Approval.** **Under `--auto-run`:** skip this prompt and proceed to [Step 4] end-to-end (that flag's sole, documented purpose for this step; executable/gate config values are a separate matter, confirmed in `states/update_config.md`, whose batched approval is honored even under `--auto-run`). **Under the default flow (no `--auto-run`) — a hard stop:** show the user the finished plan (Requirements, Acceptance Criteria, Interface), then **STOP and wait — do NOT continue to [Step 4], the config gate, `init`, or any downstream state until one of the following actually happens in this conversation:**
+- [Step 3] **Cold-read self-containment pass.** Re-read the finished `plan.md` **from disk** (not from memory — memory is contaminated by this conversation).
+  - Check any `plan body warnings` from [Step 2] (or `plan_warnings` in its JSON): each is a **prompt to check, not a verdict** — read the phrase in context and fix it if it really does point outside the document; leaving one unchanged with a one-line reason is a valid outcome. Never rewrite legitimate prose (an intra-document backreference, a stated decision) just to silence a warning.
+  - For each section, ask: **could a role that only has this file execute it?** Fix any pointer to this conversation, any term left undefined in the body, or any machine-local/session path (`dp-planner.md` Rule 9) on the spot.
+  - The driver's warnings are lexical, not semantic, and incomplete — **zero warnings is not evidence of self-containment.** This pass is the real check.
+  - If a section heading changed, re-run [Step 2] once.
+
+- [Step 4] **Approval.** **Under `--auto-run`:** skip this prompt and proceed to [Step 5] end-to-end (that flag's sole, documented purpose for this step; executable/gate config values are a separate matter, confirmed in `states/update_config.md`, whose batched approval is honored even under `--auto-run`). **Under the default flow (no `--auto-run`) — a hard stop:** show the user the finished plan (Requirements, Acceptance Criteria, Interface), then **STOP and wait — do NOT continue to [Step 5], the config gate, `init`, or any downstream state until one of the following actually happens in this conversation:**
   - **They reply now** — an explicit affirmative reply releases the gate; a decline or requested change sends you back to revise (loop to [Step 1]/[Step 2]) and show it again. Displaying the plan, or your own judgement that it looks ready, is **not** approval — only their reply is.
   - **They come back later** — tell them nothing has run yet: the plan is saved at `plan_path`, and they can proceed whenever by re-invoking `/dev-pipeline --plan <plan_path>` themselves — that invocation is itself their approval, the same as any other `--plan` run.
 
   **Global Rule 11 does not override this pause:** that rule stops you mistaking a *role's* finished output for a finished *state*; it is not license to skip this gate — hold here until one of the two paths above actually happens.
 
-- [Step 4] **Hand off.** Continue with `plan_path` in the Run Context to the **config gate**: if `config_complete` is false, follow `states/update_config.md` (using `plan_path`) first, then `states/init.md`; otherwise go straight to `states/init.md`. **Exception — reconcile the mode:** if the plan's `## Mode` recommendation conflicts with the configured `driver.tdd_mode` (e.g. the planner classified this as regression/existing-behavior → no-TDD but the config still has `tdd_mode: true`), route through `states/update_config.md` to reconcile it **even when `config_complete` is true** — the mode must match the work, and config is only ever changed there.
+- [Step 5] **Hand off.** Continue with `plan_path` in the Run Context to the **config gate**: if `config_complete` is false, follow `states/update_config.md` (using `plan_path`) first, then `states/init.md`; otherwise go straight to `states/init.md`. **Exception — reconcile the mode:** if the plan's `## Mode` recommendation conflicts with the configured `driver.tdd_mode` (e.g. the planner classified this as regression/existing-behavior → no-TDD but the config still has `tdd_mode: true`), route through `states/update_config.md` to reconcile it **even when `config_complete` is true** — the mode must match the work, and config is only ever changed there.
 
 **Checklist:**
 - [ ] Followed `dp-planner.md` conversationally; explored read-only; wrote the plan to `.dev-pipeline/plans/<YYYYMMDD>-<slug>.md` (or the user-named path) and saved `plan_path`
 - [ ] `validate-config --plan` passed on the plan body (or, after ≤3 repair attempts, stopped and asked the user)
+- [ ] Did a cold-read self-containment pass on the plan from disk, checking (but not blindly trusting) any driver warnings
 - [ ] Default flow showed the finished plan AND blocked for the user's explicit approval reply before handing off — display alone is not approval (skipped under `--auto-run`)
 - [ ] Proceeded to the config gate (`states/update_config.md` if `config_complete` is false) then `states/init.md`

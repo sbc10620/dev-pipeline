@@ -9,6 +9,45 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.6.0] - 2026-07-30
+
+`dp-planner` is the one role that runs conversationally in the host session, so it sees the
+full planning conversation — pasted stack traces, decisions reached mid-chat, whatever the user
+typed. Every downstream role does not: `init` copies `plan.md` verbatim into `contract.md`, and
+the test author, implementor, and reviewer read only that file, in their own headless run,
+possibly in a fresh session days later via `/dev-pipeline --plan <path>` (`dp-reviewer.md`
+explicitly forbids relying on prior context). Nothing in `dp-planner.md`'s Global Rules said the
+plan had to stand on its own, and `validate_plan_body` checks structure only — so a plan could
+silently carry a phrase like "as we discussed, use the error shape you pasted above" straight
+into the contract, with no channel for whoever picks it up to resolve it.
+
+Four layers now guard against this, in order of how much they can actually judge:
+
+1. `dp-planner.md` gets a new Global Rule 9: write for a cold reader — anything known only from
+   this conversation must be restated in the body or dropped, and a Step 4 self-check asks the
+   planner to re-read the finished file from disk as if it had never seen the conversation.
+2. `states/planning.md` gets a new Step 3 (cold-read self-containment pass) between validation and
+   approval, with the state's checklist and internal `[Step N]` cross-references renumbered to
+   match.
+3. `dp-plan-reviewer.md`'s adversarial checklist and its Rule 6 finding taxonomy both gain
+   "session-dependent content" as a reportable finding; `states/plan_review.md`'s recommended
+   default `focus` text is updated to match, with a note to keep the two in sync going forward.
+4. `driver.py` adds a narrow **lexical** scanner (`scan_plan_conversation_refs`) for a handful of
+   English phrases that point outside the document ("as discussed", "you mentioned", "per your
+   message", …). This is a smell test, not a semantic check — the driver never saw the planning
+   conversation and cannot know which facts came from it, so the pattern list is deliberately
+   short: intra-document backreferences ("as described above"), domain vocabulary ("the attached
+   handler"), and a stated decision ("we decided to raise ValueError") are legitimate plan prose
+   and are excluded on purpose, since a noisy scanner either gets ignored or, worse, prompts a
+   rewrite of good prose just to silence it. It is **advisory only, never fatal** — surfaced as a
+   `[dev-pipeline] Plan body warnings (advisory, not blocking):` stderr block plus a
+   `plan_warnings` key in `validate-config`'s and `init`'s success output — and a clean scan is
+   never evidence of self-containment; layers 1–3 are the real gate. It is wired into both
+   `validate-config --plan` (the session that just wrote the plan) and `init` itself, since
+   `validate-config --plan` is only ever invoked from `states/planning.md` — without the `init`
+   hook the warning would never reach the one scenario that actually motivated it, a cold
+   `--plan <path>` re-run in a different session.
+
 ## [7.5.3] - 2026-07-29
 
 A third adversarial review of the same fix (focused specifically on "does the git behavior

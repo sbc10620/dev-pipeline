@@ -3121,6 +3121,86 @@ class TestPlanBody(PipelineTestCase):
         self.assertNotEqual(r2.returncode, 0)
         self.assertIn("Acceptance Criteria", r2.stderr)
 
+    def test_validate_config_warns_on_conversation_refs(self):
+        # Session-deixis in the body is advisory, not fatal: exit 0, a stderr
+        # warnings block, and a non-empty plan_warnings in the JSON.
+        p = self.make_pipeline(tdd_mode=False)
+        cfg_path = p.project / ".dev-pipeline" / "dev-pipeline.config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(p._config), encoding="utf-8")
+        dirty = p.project / "dirty.md"
+        dirty.write_text(plan_body(False) + "\nAs we discussed, use JSON errors.\n",
+                          encoding="utf-8")
+        r = run_driver("validate-config", "--config", str(cfg_path), "--plan", str(dirty))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Plan body warnings (advisory, not blocking)", r.stderr)
+        self.assertIn("as we discussed", r.stderr.lower())
+        self.assertTrue(r.json["plan_warnings"])
+
+    def _load_driver_module(self, name):
+        spec = importlib.util.spec_from_file_location(name, DRIVER)
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+        return drv
+
+    def test_bare_as_discussed_is_matched(self):
+        # Regression guard: the pronoun group must not require a mandatory space
+        # that a bare "as discussed" (no "we"/"you"/"I") can never satisfy.
+        drv = self._load_driver_module("dp_driver_deixis_bare")
+        warnings = drv.scan_plan_conversation_refs("as discussed, retries are capped at 3.")
+        self.assertTrue(warnings, "bare 'as discussed' must be flagged")
+
+    def test_intra_document_backreference_not_warned(self):
+        # False-positive guard: intra-document backreferences, domain vocabulary,
+        # and a stated decision are legitimate plan prose and must not be flagged.
+        drv = self._load_driver_module("dp_driver_deixis_clean")
+        clean = [
+            "As described above, the baseline is a tree hash.",
+            "See the output above for the expected shape.",
+            "The attached handler processes each event.",
+            "We decided to raise ValueError instead of returning None.",
+            "This runs in this session only during planning.",
+        ]
+        for line in clean:
+            self.assertEqual(drv.scan_plan_conversation_refs(line), [],
+                              f"unexpected warning for: {line!r}")
+
+    def test_validate_config_clean_plan_has_no_warnings(self):
+        p = self.make_pipeline(tdd_mode=False)
+        cfg_path = p.project / ".dev-pipeline" / "dev-pipeline.config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(p._config), encoding="utf-8")
+        clean = p.project / "clean.md"
+        clean.write_text(plan_body(False), encoding="utf-8")
+        r = run_driver("validate-config", "--config", str(cfg_path), "--plan", str(clean))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.json["plan_warnings"], [])
+
+    def test_conversation_refs_inside_code_fence_are_ignored(self):
+        drv = self._load_driver_module("dp_driver_deixis_fence")
+        body = (
+            "# Plan: Test\n\n"
+            "## Requirements\n- R1. do the thing\n\n"
+            "## Acceptance Criteria\n- [ ] AC1. given x, return y\n\n"
+            "## Examples\n"
+            "````markdown\n"
+            "As we discussed, the shape is JSON.\n"
+            "````\n"
+        )
+        self.assertEqual(drv.scan_plan_conversation_refs(body), [])
+
+    def test_init_warns_but_does_not_block_on_conversation_refs(self):
+        # A conversation-deixis phrase must never block run creation — advisory
+        # only, surfaced on stderr at init too (the only place a warning reaches
+        # a cold `--plan <path>` re-run in a fresh session).
+        p = self.make_pipeline(tdd_mode=False)
+        dirty_text = plan_body(False) + "\nYou mentioned this needs retries.\n"
+        proc = p.init(plan_text=dirty_text, expect_success=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Plan body warnings (advisory, not blocking)", proc.stderr)
+        self.assertIsNotNone(proc.json)
+        self.assertIn("run_dir", proc.json)
+
     def test_old_config_with_spec_author_runner_rejected(self):
         cfg = valid_config()
         cfg["runners"]["spec_author"] = [{"type": "bash", "command": "true"}]
