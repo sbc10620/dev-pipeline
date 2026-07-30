@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -43,7 +44,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.6.0"
+__version__ = "7.7.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -1056,6 +1057,10 @@ def cmd_init(args) -> None:
             "worktree_branch": worktree_branch,
             "worktree_base_ref": worktree_base_ref,
             "tdd_mode": tdd_mode,
+            # 7.7.0: frozen at init, like tdd_mode/work_root — .get(False) elsewhere
+            # so a pre-7.7.0 run resumed under this driver is never retroactively
+            # broken by _verify_provenance (see AGENTS.md "Determinism").
+            "provenance_enforced": True,
             # red_phase is true only while the very first RED verification is pending.
             # It flips to false once red_test confirms RED, so later test fixes
             # (driven by review findings) do not re-impose the failing-test gate.
@@ -1185,6 +1190,34 @@ def _implementor_blocked_text(result: dict) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+def _verify_provenance(result_file: pathlib.Path, enforced: bool) -> None:
+    """Require result_file to carry a matching `.provenance` marker (written only by
+    `_finalize_json` on a successful run-stage/finalize-stage validation) before a
+    state transition trusts its content. Closes the loophole where an orchestrator
+    that skipped run-stage/finalize-stage entirely hand-writes a schema-shaped
+    result and calls `driver advance` directly — the die() messages in each
+    caller's `not result_file.exists()` branch invite exactly that ("Write the
+    ... result first"). `enforced` is off for runs started before this flag
+    existed (frozen once at init — see AGENTS.md "Determinism"), so an in-flight
+    run resumed under a newer driver is never retroactively broken. Non-
+    cryptographic: a determined orchestrator could fabricate a matching marker
+    too — this defends against an honestly confused one, not a malicious one."""
+    if not enforced:
+        return
+    marker = result_file.with_name(result_file.name + ".provenance")
+    if not marker.exists():
+        die(f"{result_file.name} has no matching .provenance marker — it was not "
+            f"produced by `run-stage`/`finalize-stage`. Dispatch this role with "
+            f"`driver run-stage --role <role> --stage-input <stage_input_path>` per "
+            f"its own states/<name>.md; do not hand-write this file and call "
+            f"`advance` directly.")
+    digest = hashlib.sha256(result_file.read_bytes()).hexdigest()
+    if load_json(marker).get("sha256") != digest:
+        die(f"{result_file.name} does not match its .provenance marker (content "
+            f"changed after validation) — re-dispatch this role with `run-stage`; "
+            f"do not hand-edit a validated result file.")
+
+
 def cmd_advance(args) -> None:
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
@@ -1221,6 +1254,8 @@ def cmd_advance(args) -> None:
             e["test_implementor_runners"] = runners.get("test_implementor", [])
         elif new_state in ("red_test", "test"):
             e["tester_runners"] = runners.get("tester", [])
+        elif new_state == "review":
+            e["reviewer_runners"] = runners.get("reviewer", [])
         elif new_state == "done":
             e["run_self_evolution"] = cfg.get("driver", {}).get("run_self_evolution", False)
             # Needed to merge the worktree branch back and then tear it down;
@@ -1233,9 +1268,15 @@ def cmd_advance(args) -> None:
             # to tell the user where it is / how to clean it up manually.
             e["worktree_branch"] = state.get("worktree_branch")
             e["worktree_base_ref"] = state.get("worktree_base_ref")
-        # Note: no reviewer-runner echo here — the reviewer (like every role in
-        # 3.0.0) is run by `driver run-stage`, which reads config.runners.reviewer
-        # itself; the SKILL never needs the runner array.
+        # These *_runners arrays are audit/observability metadata ONLY: no state
+        # file and no SKILL prose reads them, and the driver decides execution
+        # mode from config.runners.<role> inside run-stage every time. They are
+        # echoed for EVERY dispatching state (including review, since 7.7.0)
+        # specifically so no state's echo looks structurally different from its
+        # siblings — an asymmetry an orchestrator once read as "review has no
+        # runner, so there is nothing to dispatch" and reviewed in-session.
+        # Every one of these must also be listed in _STAGE_INPUT_CONTROL below,
+        # or it leaks into that role's own prompt.
         return e
 
     def transition(new_state: str, outcome: str, failure_type=None, halt_reason=None, extra: dict = None):
@@ -1338,6 +1379,7 @@ def cmd_advance(args) -> None:
                 "exact path by hand — minimally: "
                 '{"status": "implemented", "summary": "<one-line outcome>"} — '
                 "or start a new run.")
+        _verify_provenance(result_file, state.get("provenance_enforced", False))
         result = load_json(result_file)
         errors = validate_against_schema(result, "implementor-result.schema.json")
         if errors:
@@ -1408,6 +1450,7 @@ def cmd_advance(args) -> None:
         result_file = get_iter_path(run_dir, state) / "red-test-result.json"
         if not result_file.exists():
             die(f"red-test-result.json not found at {result_file}. Write the tester result first.")
+        _verify_provenance(result_file, state.get("provenance_enforced", False))
         result = load_json(result_file)
         errors = validate_against_schema(result, "test-result.schema.json")
         if errors:
@@ -1480,6 +1523,7 @@ def cmd_advance(args) -> None:
                 "optional then), write a valid status file to this exact path by hand "
                 'to unblock it — minimally: {"status": "implemented", "summary": '
                 '"<one-line outcome>"} — or start a new run.')
+        _verify_provenance(result_file, state.get("provenance_enforced", False))
         result = load_json(result_file)
         errors = validate_against_schema(result, "implementor-result.schema.json")
         if errors:
@@ -1532,6 +1576,7 @@ def cmd_advance(args) -> None:
         result_file = get_iter_path(run_dir, state) / "test-result.json"
         if not result_file.exists():
             die(f"test-result.json not found at {result_file}. Write the tester result first.")
+        _verify_provenance(result_file, state.get("provenance_enforced", False))
         result = load_json(result_file)
         errors = validate_against_schema(result, "test-result.schema.json")
         if errors:
@@ -1580,6 +1625,7 @@ def cmd_advance(args) -> None:
         result_file = get_iter_path(run_dir, state) / "review-result.json"
         if not result_file.exists():
             die(f"review-result.json not found at {result_file}. Write the reviewer result first.")
+        _verify_provenance(result_file, state.get("provenance_enforced", False))
         result = load_json(result_file)
         # A run interrupted under a pre-6.1.1 driver may have persisted a result
         # with the removed `source` field; tolerate it here (advance re-validates
@@ -2426,6 +2472,7 @@ _STAGE_INPUT_CONTROL = {
     "directive", "iter_dir", "previous_state", "next_state", "iterations",
     "halt_reason", "tdd_mode", "result_filename", "red_test",
     "implementor_runners", "test_implementor_runners", "tester_runners",
+    "reviewer_runners",
     # resume-injected metadata — must never reach a role's prompt. cmd_resume also
     # builds stage-input from the pristine echo (before injecting these), so this
     # is defense-in-depth for a byte-identical re-persist.
@@ -2649,6 +2696,18 @@ def _finalize_json(output_file: pathlib.Path, normalizer: str, schema_name) -> "
     # Every downstream consumer (driver advance, the SKILL) reads this with a plain
     # json.loads, so persist the canonical object regardless of how it was formatted.
     output_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 7.7.0: record that THIS validation actually happened here, so cmd_advance can
+    # refuse to trust a result file that was never produced by run-stage/finalize-
+    # stage — closes the "orchestrator hand-writes a schema-valid file and calls
+    # `driver advance` directly" path (an incident's likely actual route when a
+    # role's echo confused it into skipping its own state file; the finalize-stage
+    # runner-type guard elsewhere only defends a call that path never makes).
+    # Non-cryptographic (sha256 + timestamp, no secret/nonce): stops an honestly
+    # confused orchestrator, not a determined adversarial one that fakes the
+    # marker too — see AGENTS.md's "prose is the only containment" caveat.
+    marker = output_file.with_name(output_file.name + ".provenance")
+    save_json(marker, {"sha256": hashlib.sha256(output_file.read_bytes()).hexdigest(),
+                        "written_at": now_iso()})
     return None
 
 
@@ -2946,21 +3005,49 @@ def cmd_finalize_stage(args) -> None:
     (same pipeline, keyed off schema presence rather than category) — a file
     role's git delta is still its primary content result, but its status JSON is
     validated identically to a json role's. Only a schema-less role (none
-    currently exist) is a no-op here."""
+    currently exist) is a no-op here.
+
+    7.7.0: finalize-stage exists ONLY to validate a result the SKILL obtained
+    from a main-session/subagent handoff. If this role's configured runner is
+    anything else, the role was never actually dispatched to its configured
+    LLM — reject rather than bless a hand-authored result, which `advance`
+    would otherwise read straight off disk (mitigated separately by the
+    `.provenance` marker `_verify_provenance` checks, but this rejects the
+    misuse at its own source instead of relying on that alone). The check runs
+    BEFORE the schema-less early return below so it is unconditional per role,
+    and inspects the WHOLE runner array's type set, not just its first entry —
+    mirrors `cmd_run_stage`'s own empty/unconfigured/mixed-array guards."""
     run_dir = pathlib.Path(args.run).resolve()
     role = args.role
     if role not in ROLE_META:
         die(f"Unknown role: {role}")
     meta = ROLE_META[role]
-    if not meta.get("schema"):
-        emit({"ok": True, "role": role, "category": meta["category"],
-              "note": "no schema for this role — nothing to finalize"})
-        return
     stage_input = _load_stage_input(run_dir, args.stage_input, role)
     cfg = load_json(run_dir / "config.snapshot.json")
     work = pathlib.Path(stage_input.get("work_dir") or run_dir)
     output_file = pathlib.Path(stage_input["output_file"]) if stage_input.get("output_file") else (work / f"{role}-output.json")
     runners = cfg.get("runners", {}).get(role, [])
+    types = {r.get("type") for r in runners if isinstance(r, dict)}
+    if types not in ({"main-session"}, {"subagent"}):
+        configured = sorted(t for t in types if t) or None
+        if not runners:
+            detail = f"config.runners.{role} is absent or empty in this run's frozen snapshot"
+        else:
+            detail = f"config.runners.{role} is configured as {configured}, not main-session/subagent"
+        emit({"ok": False, "role": role, "reason": "wrong_execution_mode",
+              "configured_type": configured,
+              "problem": (f"{detail} — finalize-stage only validates a handoff result. "
+                          f"This role was never dispatched: call `run-stage --run "
+                          f"<run_dir> --role {role} --stage-input <stage_input_path>`, "
+                          f"which executes the configured runner itself. Do NOT "
+                          f"re-execute this role yourself and do NOT hand-write its "
+                          f"result file."),
+              "output_file": str(output_file)})
+        sys.exit(2)
+    if not meta.get("schema"):
+        emit({"ok": True, "role": role, "category": meta["category"],
+              "note": "no schema for this role — nothing to finalize"})
+        return
     first = runners[0] if runners and isinstance(runners[0], dict) else {}
     # Default the handoff normalizer to `default` (tolerates a fence AND bare JSON):
     # a host model may fence its output despite the "no fences" directive, and a

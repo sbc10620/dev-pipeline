@@ -14,10 +14,12 @@ Run:
 """
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -258,51 +260,68 @@ class Pipeline:
         n = it.get("test_implementation", 0) + it["test"] + it["review"]
         return self.run_dir / "iterations" / str(n)
 
+    def _write_provenance_marker(self, result_path):
+        """Simulate what `_finalize_json` writes on a real run-stage/finalize-stage
+        success, so a hand-constructed test fixture satisfies `_verify_provenance`
+        (7.7.0) the same way a real dispatch would have. Deterministic tests write
+        result files directly (no LLM) by design (AGENTS.md "Testing") — this keeps
+        that idiom working under the new advance-side provenance check without
+        weakening what it actually verifies (content hash, not authorship)."""
+        digest = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        marker = result_path.with_name(result_path.name + ".provenance")
+        marker.write_text(json.dumps({"sha256": digest, "written_at": "2024-01-01T00:00:00Z"}),
+                          encoding="utf-8")
+
     def write_test_result(self, **kwargs):
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / "test-result.json").write_text(
-            json.dumps(test_result(**kwargs)), encoding="utf-8"
-        )
+        p = d / "test-result.json"
+        p.write_text(json.dumps(test_result(**kwargs)), encoding="utf-8")
+        self._write_provenance_marker(p)
 
     def write_implementor_result(self, **kwargs):
         """Write the (since 6.6.0, mandatory) implementor-result.json the
         implementation state's advance reads to decide its next transition."""
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / "implementor-result.json").write_text(
-            json.dumps(implementor_result(**kwargs)), encoding="utf-8"
-        )
+        p = d / "implementor-result.json"
+        p.write_text(json.dumps(implementor_result(**kwargs)), encoding="utf-8")
+        self._write_provenance_marker(p)
 
     def write_test_implementor_result(self, **kwargs):
         """Write the (since 6.6.0, mandatory) test_implementor-result.json —
         shares the implementor-result schema/factory."""
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / "test_implementor-result.json").write_text(
-            json.dumps(implementor_result(**kwargs)), encoding="utf-8"
-        )
+        p = d / "test_implementor-result.json"
+        p.write_text(json.dumps(implementor_result(**kwargs)), encoding="utf-8")
+        self._write_provenance_marker(p)
 
     def write_red_test_result(self, **kwargs):
         """Write the red-test-result.json the red_test state consumes."""
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / "red-test-result.json").write_text(
-            json.dumps(test_result(**kwargs)), encoding="utf-8"
-        )
+        p = d / "red-test-result.json"
+        p.write_text(json.dumps(test_result(**kwargs)), encoding="utf-8")
+        self._write_provenance_marker(p)
 
     def write_review_result(self, **kwargs):
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / "review-result.json").write_text(
-            json.dumps(review_result(**kwargs)), encoding="utf-8"
-        )
+        p = d / "review-result.json"
+        p.write_text(json.dumps(review_result(**kwargs)), encoding="utf-8")
+        self._write_provenance_marker(p)
 
     def write_raw_result_file(self, name, content):
-        """Write an arbitrary (possibly invalid) result file for guard tests."""
+        """Write an arbitrary (possibly invalid) result file for guard tests. Still
+        gets a provenance marker (of whatever bytes were written) — these tests
+        exercise the schema/content guard, not the provenance guard, which would
+        otherwise intercept first and mask the assertion under test."""
         d = self._current_iter_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(content, encoding="utf-8")
+        p = d / name
+        p.write_text(content, encoding="utf-8")
+        self._write_provenance_marker(p)
 
 
 class PipelineTestCase(unittest.TestCase):
@@ -2449,6 +2468,10 @@ class TestAdvanceEchoes(PipelineTestCase):
         r3 = p.advance()  # test -> review
         self.assertEqual(r3.json["next_state"], "review")
         self.assertFalse(r3.json["tdd_mode"])
+        # 7.7.0: echoed for symmetry with implementor_runners/tester_runners/etc
+        # above — nothing reads it, but its absence was the false signal an
+        # orchestrator once misread as "review has nothing to dispatch."
+        self.assertEqual(r3.json["reviewer_runners"], p._config["runners"]["reviewer"])
 
         p.write_review_result(verdict="approve")
         r4 = p.advance()  # review -> done
@@ -2489,6 +2512,23 @@ class TestAdvanceEchoes(PipelineTestCase):
         self.assertEqual(r1.json["next_state"], "test_implementation")
         self.assertTrue(r1.json["tdd_mode"])
 
+    def test_every_runners_echo_key_is_denylisted(self):
+        # Structural regression guard (7.7.0): every `e["<x>_runners"] = ...` key
+        # dest_echoes can produce must be registered in _STAGE_INPUT_CONTROL, or it
+        # leaks into that role's own prompt via build_stage_input — this is exactly
+        # the mistake reviewer_runners would have made without its denylist entry.
+        # Scans driver.py's own source (dest_echoes is a private closure inside
+        # cmd_advance, not callable in isolation) so a 5th role added later without
+        # updating the denylist fails this test instead of leaking silently.
+        src = DRIVER.read_text(encoding="utf-8")
+        echoed_keys = set(re.findall(r'e\["(\w*_runners)"\]\s*=', src))
+        self.assertTrue(echoed_keys)  # sanity: the pattern actually matches something
+        spec = importlib.util.spec_from_file_location("dp_driver_control_guard", DRIVER)
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+        missing = echoed_keys - drv._STAGE_INPUT_CONTROL
+        self.assertEqual(missing, set(), f"echoed runner keys not denylisted: {missing}")
+
 
 class TestStageInputWiring(PipelineTestCase):
     """init/advance persist a stage-input.json so `driver run-stage` can consume
@@ -2524,6 +2564,23 @@ class TestStageInputWiring(PipelineTestCase):
         self.assertNotIn("orchestrator_reminder", si["inputs"])
         self.assertNotIn("orchestrator_reminder", r.json)
 
+    def test_advance_review_stage_input_excludes_reviewer_runners(self):
+        # 7.7.0: reviewer_runners is echoed (Tier 2, symmetry) but must NOT reach
+        # the reviewer's own prompt — that would leak its execution command (tool
+        # envelope, model flags) to the one role most in need of independence. The
+        # load-bearing regression guard for the _STAGE_INPUT_CONTROL registration.
+        p = self.started(tdd_mode=False)
+        p.advance()  # init -> implementation
+        p.write_implementor_result(status="implemented")
+        p.advance()  # implementation -> test
+        p.write_test_result(status="pass")
+        p.advance()  # test -> review
+        si = json.loads((p.run_dir / "iterations" / "0" / "stage-input.json").read_text(encoding="utf-8"))
+        self.assertEqual(si["role"], "reviewer")
+        self.assertTrue(si["output_file"].endswith("review-result.json"))
+        self.assertIn("reviewer_config", si["inputs"])  # the prompt/focus block: expected
+        self.assertNotIn("reviewer_runners", si["inputs"])  # the runner array: must not leak
+
     def test_advance_writes_implementor_output_file(self):
         # 6.5.0: implementor (a file role) gets an output_file too, so its prompt
         # can be told an exact path for its status JSON — iter_dir itself is
@@ -2544,6 +2601,87 @@ class TestStageInputWiring(PipelineTestCase):
         si = json.loads((p.run_dir / "iterations" / "0" / "stage-input.json").read_text(encoding="utf-8"))
         self.assertEqual(si["role"], "test_implementor")
         self.assertTrue(si["output_file"].endswith("test_implementor-result.json"))
+
+
+class TestProvenanceMarker(PipelineTestCase):
+    """7.7.0 Tier 0: `driver advance` must refuse to trust a result file lacking a
+    matching `.provenance` marker (written only by `_finalize_json` on a real
+    run-stage/finalize-stage success) — the actual incident path, where an
+    orchestrator that skipped its own state file hand-wrote review-result.json
+    and called `driver advance` directly. `Pipeline.write_*_result` (used
+    throughout the rest of the suite) writes a marker to simulate a real
+    dispatch, so this class deliberately bypasses it to reproduce the gap."""
+
+    def test_init_freezes_provenance_enforced(self):
+        p = self.make_pipeline(tdd_mode=False)
+        p.init()
+        state = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertTrue(state["provenance_enforced"])
+
+    def test_advance_rejects_review_result_without_marker(self):
+        # Reproduces the incident: hand-write a perfectly valid review-result.json
+        # (no run-stage, no finalize-stage, no marker) and call advance directly.
+        p = self.started(tdd_mode=False)
+        p.advance()  # init -> implementation
+        p.write_implementor_result(status="implemented")
+        p.advance()  # implementation -> test
+        p.write_test_result(status="pass")
+        p.advance()  # test -> review
+        iter_dir = p.run_dir / "iterations" / "0"
+        (iter_dir / "review-result.json").write_text(
+            json.dumps(review_result(verdict="approve")), encoding="utf-8")  # no marker
+        r = p.advance()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(".provenance marker", r.stderr)
+        self.assertIn("run-stage", r.stderr)
+
+    def test_advance_rejects_test_result_without_marker(self):
+        # Same gap, a different one of the 5 branches sharing _verify_provenance.
+        p = self.started(tdd_mode=False)
+        p.advance()  # init -> implementation
+        p.write_implementor_result(status="implemented")
+        p.advance()  # implementation -> test
+        iter_dir = p.run_dir / "iterations" / "0"
+        (iter_dir / "test-result.json").write_text(
+            json.dumps(test_result(status="pass")), encoding="utf-8")  # no marker
+        r = p.advance()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(".provenance marker", r.stderr)
+
+    def test_advance_rejects_tampered_marker(self):
+        # A marker present but not matching the result file's current content
+        # (hand-edited after validation) must also be rejected, not just a
+        # missing marker.
+        p = self.started(tdd_mode=False)
+        p.advance()  # init -> implementation
+        p.write_implementor_result(status="implemented")
+        p.advance()  # implementation -> test
+        p.write_test_result(status="pass")  # writes a valid, matching marker
+        iter_dir = p.run_dir / "iterations" / "0"
+        (iter_dir / "test-result.json").write_text(
+            json.dumps(test_result(status="fail", failure_type="code")), encoding="utf-8")
+        r = p.advance()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("does not match its .provenance marker", r.stderr)
+
+    def test_advance_tolerates_missing_marker_on_pre_7_7_0_run(self):
+        # Backward compatibility: a run started before this flag existed (state.json
+        # has no provenance_enforced key at all) must resume exactly as before —
+        # `_verify_provenance` is a no-op when `enforced` is falsy.
+        p = self.started(tdd_mode=False)
+        p.advance()  # init -> implementation
+        p.write_implementor_result(status="implemented")
+        p.advance()  # implementation -> test
+        state_path = p.run_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        del state["provenance_enforced"]  # simulate a pre-7.7.0 run.json
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        iter_dir = p.run_dir / "iterations" / "0"
+        (iter_dir / "test-result.json").write_text(
+            json.dumps(test_result(status="pass")), encoding="utf-8")  # no marker
+        r = p.advance()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.json["next_state"], "review")
 
 
 class TestRunStageIntegration(PipelineTestCase):
@@ -3477,6 +3615,24 @@ class TestRunnerModes(unittest.TestCase):
         self.assertTrue(r.json["ok"])
         self.assertNotIn("orchestrator_reminder", r.json)
 
+    def test_run_stage_bash_success_writes_provenance_marker(self):
+        # 7.7.0 Tier 0: the single choke point (_finalize_json) both a bash
+        # runner's success path and finalize-stage share must record a matching
+        # .provenance marker so cmd_advance can later trust the result.
+        result = review_result(verdict="approve")
+        run_dir, proj, work, sp = self._setup("reviewer", [
+            {"type": "bash", "command": "printf '%s' " + shlex.quote(json.dumps(result))
+             + " > {output_file}", "normalizer": "default"}])
+        r = run_driver("run-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        outf = work / "reviewer-output.json"
+        marker = outf.with_name(outf.name + ".provenance")
+        self.assertTrue(marker.exists())
+        marker_data = json.loads(marker.read_text(encoding="utf-8"))
+        digest = hashlib.sha256(outf.read_bytes()).hexdigest()
+        self.assertEqual(marker_data["sha256"], digest)
+        self.assertIn("written_at", marker_data)
+
     def test_finalize_stage_carries_orchestrator_reminder(self):
         # 7.5.0: finalize-stage's success payload must carry the IDENTICAL
         # orchestrator_reminder string run-stage's bash path does (SKILL.md and
@@ -3520,6 +3676,76 @@ class TestRunnerModes(unittest.TestCase):
         r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "tester", "--stage-input", str(sp))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("problem", r.stdout)
+
+    def test_finalize_stage_rejects_bash_configured_role(self):
+        # 7.7.0 Tier 1: finalize-stage exists ONLY to validate a main-session/
+        # subagent handoff. A role configured as `bash` was never dispatched via
+        # a handoff at all — reject even though the written result is perfectly
+        # schema-valid, proving this is a provenance check, not a content check
+        # (the incident's actual shape: a plausible hand-authored result).
+        run_dir, proj, work, sp = self._setup(
+            "reviewer", [{"type": "bash", "command": "x > {output_file}", "normalizer": "default"}])
+        (work / "reviewer-output.json").write_text(
+            json.dumps(review_result(verdict="approve")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        out = json.loads(r.stdout)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "wrong_execution_mode")
+        self.assertEqual(out["configured_type"], ["bash"])
+        self.assertIn("run-stage", out["problem"])
+
+    def test_finalize_stage_rejects_unconfigured_sentinel(self):
+        run_dir, proj, work, sp = self._setup("reviewer", [{"type": "unconfigured"}])
+        (work / "reviewer-output.json").write_text(
+            json.dumps(review_result(verdict="approve")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["reason"], "wrong_execution_mode")
+        self.assertEqual(out["configured_type"], ["unconfigured"])
+
+    def test_finalize_stage_rejects_empty_runners(self):
+        run_dir, proj, work, sp = self._setup("reviewer", [])
+        (work / "reviewer-output.json").write_text(
+            json.dumps(review_result(verdict="approve")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["reason"], "wrong_execution_mode")
+        self.assertIsNone(out["configured_type"])
+        self.assertIn("absent or empty", out["problem"])
+
+    def test_finalize_stage_rejects_mixed_mode_array(self):
+        run_dir, proj, work, sp = self._setup(
+            "reviewer", [{"type": "subagent"}, {"type": "bash", "command": "x"}])
+        (work / "reviewer-output.json").write_text(
+            json.dumps(review_result(verdict="approve")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["reason"], "wrong_execution_mode")
+
+    def test_finalize_stage_reject_leaves_output_untouched(self):
+        # A rejection must not run _finalize_json at all — the fenced JSON must
+        # survive unmodified (proves the reject happens before normalize/persist).
+        run_dir, proj, work, sp = self._setup(
+            "reviewer", [{"type": "bash", "command": "x > {output_file}"}])
+        outf = work / "reviewer-output.json"
+        raw = "```json\n" + json.dumps(review_result(verdict="approve")) + "\n```\n"
+        outf.write_text(raw, encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "reviewer", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(outf.read_text(encoding="utf-8"), raw)
+
+    def test_finalize_stage_rejects_bash_configured_file_role(self):
+        # The guard is uniform across categories, not a json-role carve-out.
+        run_dir, proj, work, sp = self._setup(
+            "implementor", [{"type": "bash", "command": "true"}], json_role=False)
+        (work / "implementor-output.json").write_text(
+            json.dumps(implementor_result(status="implemented")), encoding="utf-8")
+        r = run_driver("finalize-stage", "--run", str(run_dir), "--role", "implementor", "--stage-input", str(sp))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["reason"], "wrong_execution_mode")
 
     def test_finalize_stage_file_role_validates_status_json(self):
         # 6.6.0: a file role's status JSON is no longer a finalize-stage no-op —
@@ -3874,6 +4100,23 @@ class TestPlanReview(unittest.TestCase):
                          "--stage-input", "stage-input.json")
         self.assertEqual(fr.returncode, 0, fr.stderr)
         self.assertTrue(fr.json["ok"])
+
+    def test_finalize_stage_rejects_bash_plan_reviewer(self):
+        # 7.7.0 Tier 1's finalize-stage guard extends to plan_reviewer for free:
+        # cmd_review_plan writes the FULL user config into the throwaway review
+        # dir's config.snapshot.json (no code change needed here), so the same
+        # runner-type check resolves correctly. The correct bash path (above,
+        # test_review_plan_bash_runner_end_to_end) never calls finalize-stage at
+        # all — this documents what happens if something calls it anyway.
+        payload = json.dumps(plan_review_result(verdict="approve"))
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        review_dir = list((self.proj / ".dev-pipeline" / "plan-reviews").iterdir())[0]
+        fr = run_driver("finalize-stage", "--run", str(review_dir), "--role", "plan_reviewer",
+                         "--stage-input", "stage-input.json")
+        self.assertNotEqual(fr.returncode, 0)
+        self.assertEqual(json.loads(fr.stdout)["reason"], "wrong_execution_mode")
 
     def test_adding_plan_reviewer_does_not_affect_config_complete(self):
         # A fully-configured project (the 4 required roles) must stay

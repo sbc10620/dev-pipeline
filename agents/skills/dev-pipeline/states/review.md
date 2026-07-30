@@ -2,7 +2,7 @@
 
 **Goal:** Prepare the change diff, run the reviewer runner, advance (the driver applies the gate).
 
-The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `contract_path`, `changes_diff` (the path the reviewer will read), `reviewer_config`, and **`work_root`**. The driver persisted the reviewer context to `<iter_dir>/stage-input.json`, with `output_file` set to `<iter_dir>/review-result.json`.
+The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `contract_path`, `changes_diff` (the path the reviewer will read), `reviewer_config`, `reviewer_runners`, and **`work_root`**. The driver persisted the reviewer context to `<iter_dir>/stage-input.json`, with `output_file` set to `<iter_dir>/review-result.json`.
 
 - [Step 1] **Write the change diff** to the echoed `changes_diff` path so the reviewer can read it. Scope it to the pipeline's manifest when present (so unrelated/untracked files are not reviewed). **Run from `work_root`, not `project_root`** — identical under a normal run, but `work_root` is the isolated worktree checkout under `--worktree` (see `states/init.md`); the diff must reflect the worktree's own history, not the main checkout's. Check for an initial commit: `git -C <work_root> rev-parse --verify HEAD 2>/dev/null`.
   - **Manifest present** (`<run_dir>/changed-manifest.txt`): mark new files intent-to-add **one path at a time** so they show as `new file` hunks (a plain `diff HEAD` **omits untracked files** — the reviewer has no Bash and sees only this diff), write the diff, then undo the marking so the working tree is unchanged for later states. Mark per path (a single `add -N` with several paths aborts wholesale if any manifest entry is stale — created then deleted — silently omitting **all** new files); `diff`/`reset` tolerate stale pathspecs, so keep those scoped to the whole set (a shell-quoting-corrupted manifest line — see CHANGELOG 7.4.0 — would fail its own `add -N` here too, but `record-changes` already flagged that shape as a `warnings` entry when it was recorded):
@@ -15,7 +15,7 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
     ```
   - **No manifest / no HEAD (fallback):** surface untracked files first with `git -C <work_root> add -N . 2>/dev/null || true`, then diff **against the worktree, not the index** (intent-to-add files are invisible to `diff --cached`): `git -C <work_root> diff HEAD > <changes_diff>` (or, on a repo with no HEAD, `git -C <work_root> diff > <changes_diff>`), then `git -C <work_root> reset -q`.
 
-- [Step 2] **Run the reviewer:**
+- [Step 2] **Run the reviewer — unconditionally.** Run it every time you land in this state, no matter what the landing echo did or did not contain: a present field, a missing field, an empty array is never evidence the reviewer doesn't need dispatching.
   ```bash
   python3 <driver_path> run-stage --run <run_dir> --role reviewer --stage-input <iter_dir>/stage-input.json
   ```
@@ -42,7 +42,7 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
 **Checklist:**
 - [ ] Change diff written to the echoed `changes_diff` path (manifest-scoped when present; new files surfaced via `add -N`, working tree left unchanged)
 - [ ] If the reviewer was `main-session`, asked the user whether to continue here or open a new session — proceeded only per their answer
-- [ ] `run-stage --role reviewer` returned `ok: true` (valid `review-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
+- [ ] `run-stage --role reviewer` was called (never skipped or pre-empted by what the landing echo did or didn't contain) and returned `ok: true` (valid `review-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
 - [ ] (bash runner, host permitting) ran in the background with the runner log checked periodically (a quiet log is expected for some runners, not a hang); relayed to the user only when there was something new to say
 - [ ] `driver advance` called — **even after an approving review, never skipped**; followed the reported `next_state` (the driver auto-recorded any retry findings)
 - [ ] Blocking findings were left for `driver advance` to route, not hand-fixed

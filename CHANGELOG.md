@@ -9,6 +9,64 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.7.0] - 2026-07-30
+
+An incident: `config.runners.reviewer` was configured as a real runner (a `bash` type invoking
+`claude`/`codex`), but when a run landed on the `review` state, the orchestrator never opened
+`states/review.md` — it reviewed the code itself in the main session, explaining afterward that
+the `review` landing's advance echo had no `*_runners`-style field (unlike `implementation`/
+`test`/`test_implementation`, which each get one), so it inferred nothing needed dispatching.
+
+Investigating found the echo asymmetry itself was cosmetic — none of the `*_runners` echoes are
+read by any state file or SKILL prose; every state calls `run-stage` unconditionally and learns
+the mode only from its own JSON. The real, unguarded gap was downstream: `driver advance`'s five
+result-consuming branches (`test`/`red_test`/`review`/`implementation`/`test_implementation`) read
+a role's result file off disk and only schema-validate it — with no check that the file actually
+came from a real `run-stage`/`finalize-stage` call. A hand-written, schema-valid `review-result.json`
+followed by a direct `driver advance` call — the likely actual shape of this incident — passed
+clean.
+
+**Fixed.**
+- `driver advance` now refuses to trust a role's result file unless it carries a matching
+  `.provenance` marker (sha256 + timestamp), written by the one choke point (`_finalize_json`)
+  every successful bash-runner or handoff validation passes through. This is the backstop that
+  actually closes the incident's real path, not the echo asymmetry that was blamed for it.
+  Enforcement is frozen per-run at `init` (`state.provenance_enforced`), so a run started before
+  7.7.0 resumes exactly as before — nothing retroactively breaks.
+- `finalize-stage` now separately rejects a role whose configured runner isn't homogeneously
+  `main-session`/`subagent` (`ok:false`, `reason:"wrong_execution_mode"`, exit 2). It exists only
+  to validate a real handoff; a role actually configured as `bash` was never dispatched through it,
+  so blessing a plausible hand-authored result for one was always a latent hole — this closes it as
+  defense-in-depth alongside the provenance marker above.
+- **What this does not fix:** both backstops are non-cryptographic (hash + timestamp, no secret) —
+  they stop an honestly confused orchestrator, which is what actually happened here, not a
+  determined adversarial one that fabricates a matching marker too. That residual gap is inherent
+  to the "prose is the only containment for handoff modes" model this project already documents,
+  and is out of proportion to fix here.
+
+**Added.**
+- `reviewer_runners` on the `review` landing echo, closing the last `*_runners` gap for symmetry
+  with `implementor_runners`/`test_implementor_runners`/`tester_runners`. This is honestly an
+  ergonomic fix, not a functional one — nothing reads these arrays, and a role's execution mode is
+  and always was decided by `run-stage` itself. The asymmetry was still the false signal an
+  orchestrator pattern-matched on, so closing it removes that cue even though it removes no real
+  capability gap. Registered in `_STAGE_INPUT_CONTROL` in the same commit — omitting that step
+  would have leaked the reviewer's own runner command (tool envelope, model flags) into its own
+  prompt, which a new structural test now guards against for any future 5th role.
+
+**Changed.**
+- `SKILL.md` Global Rule 1 now explicitly folds in "open and follow `states/<next_state>.md` every
+  time" (previously stated only outside the numbered rules); Global Rule 9's echoed-values list no
+  longer calls `*_runners` arrays a decision value (it would have directly contradicted new Global
+  Rule 12); Global Rule 5 and §Role Execution note the `reason:"wrong_execution_mode"` exception to
+  the usual retry-once rule. New Global Rule 12 states plainly that an advance echo's field set is
+  never a dispatch decision.
+- `states/review.md` and `states/plan_review.md` updated to match — reach for the actual incident
+  is honestly zero (the orchestrator never opened either file), but both are correct hygiene for
+  a future orchestrator that does.
+- `AGENTS.md`'s "Determinism" and security-model sections updated to describe the new provenance
+  backstop and correct the now-false "reviewer has no runner echo" claim.
+
 ## [7.6.0] - 2026-07-30
 
 `dp-planner` is the one role that runs conversationally in the host session, so it sees the

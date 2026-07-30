@@ -21,7 +21,7 @@
     ```bash
     python3 <driver_path> finalize-stage --run <review_dir> --role plan_reviewer --stage-input stage-input.json
     ```
-    `<review_dir>` is the directory containing the echoed `system_file`/`user_file`/`output_file` (their common parent) — read it from those paths, never guessed or reused from an earlier run. `ok: true` → continue. `ok: false` → re-execute once with the `problem` appended (same one-retry rule every json role gets); still failing → stop and report.
+    `<review_dir>` is the directory containing the echoed `system_file`/`user_file`/`output_file` (their common parent) — read it from those paths, never guessed or reused from an earlier run. `ok: true` → continue. `ok: false` → re-execute once with the `problem` appended (same one-retry rule every json role gets); still failing → stop and report. **Exception:** an `ok: false` carrying `reason: "wrong_execution_mode"` is a config error, not an output-quality rejection — do not re-execute; report it and stop.
 
 - [Step 3] **Present the result.** Read the validated `plan-review-result.json` (the `output_file` from Step 2) and show the user the `verdict`, `summary`, and every finding (`severity`, `title`, `body`, `section`, `recommendation`) in full — do not summarize away a finding. Remind the user this is advisory: the plan reviewer never edited `plan.md`, so any revision is theirs (or the planner's, run again) to make.
 
