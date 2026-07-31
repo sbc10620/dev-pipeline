@@ -242,10 +242,13 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 | `agents/dev-pipeline-tools/driver.py` | State machine — single source of truth for state transitions |
 | `agents/dev-pipeline-tools/test/test_driver.py` | Deterministic black-box tests for the driver (CLI subprocess; no LLM) |
 | `agents/dev-pipeline-tools/test/test_e2e.py` + `e2e_lib.py` | Deterministic end-to-end run via dummy bash runners (`e2e_lib.py` = shared engine mirroring `states/*.md`; no LLM) |
-| `agents/dev-pipeline-tools/test/e2e_llm.py` | Real-LLM end-to-end harness (same engine, `claude` runners; opt-in) |
+| `agents/dev-pipeline-tools/test/e2e_llm.py` | Real-LLM end-to-end harness (same engine, real CLI runners — `claude` or `gemini` via `DP_E2E_LLM_CLI`; opt-in, triple-gated) |
+| `agents/dev-pipeline-tools/test/test_install.py` | Smoke tests for `install.sh` (content-verified file set, `.claude/` mirror, idempotency) |
+| `agents/dev-pipeline-tools/test/test_repo_consistency.py` | Repo invariants (version ↔ CHANGELOG, `CLAUDE.md` symlink, installer copy lists vs source tree) |
+| `agents/dev-pipeline-tools/test/test_runner_templates.py` | Shell-level checks of `e2e_llm.py`'s runner command templates via a fake CLI (quoting, prompt assembly) |
 | `agents/dev-pipeline-tools/schemas/` | JSON schemas for config, test-result, review-result, state, implementor-result (shared by `implementor`/`test_implementor`), plan-review-result |
 | `agents/dev-pipeline-tools/config.example.json` | Seed config (English defaults, placeholder tester instructions, `unconfigured` runners) |
-| `agents/dev-pipeline-tools/RUNNERS.md` | Verified `bash` runner command catalog — one template per role × CLI (claude/codex/cline), with result/log strategy notes; `--update-config` draws from it |
+| `agents/dev-pipeline-tools/RUNNERS.md` | `bash` runner command catalog — one template per role × CLI (claude/codex/cline/gemini), each carrying its own verification status (gemini is currently ⚠️ unverified), with result/log strategy notes; `--update-config` draws from it |
 | `agents/skills/dev-pipeline/agents/dp-planner.md` | Planner — **conversational, host-session** (not a runner). Turns a goal into one pipeline-ready `plan.md` spec body (no config header); read-only repo exploration |
 | `agents/skills/dev-pipeline/states/planning.md` | Planning orchestration (`--request`): follow the planner, `validate-config --plan` body check + bounded repair loop, approval, then the config gate + init |
 | `agents/skills/dev-pipeline/states/update_config.md` | `--update-config` / config-gate orchestration: recommend runners + `llm.*` + gate keys conversationally, user approves, `driver apply-config` writes `config.json` |
@@ -326,13 +329,25 @@ way the SKILL does), and use the standard library only — no LLM/codex invoked:
   — a deterministic full `init → … → done` run via **dummy bash runners** (file roles write
   real files, JSON roles `cat` a canned result), covering the TDD and legacy flows. When you
   change the git choreography in a state file, update `e2e_lib.py` to match.
-- **`test_install.py`** — smoke tests for `install.sh` (file set, `.claude/` mirror fidelity,
-  installed-driver version match, no config created, and idempotency across a second run).
-  Skipped without `bash`. If you add a file to the installed tree, this is what fails.
+- **`test_install.py`** — smoke tests for `install.sh`. Every installed file is compared to
+  the **content** of the source file it must be a copy of, not merely checked for existence:
+  an installer that produces all the right filenames with the wrong bytes is otherwise
+  indistinguishable from a correct one. Also covers the `.claude/` mirror, the installed
+  driver's version, no config being created, and idempotency across a second run. Skipped
+  without `bash`.
 - **`test_repo_consistency.py`** — repo invariants nothing else enforces: `__version__` vs the
   newest `CHANGELOG.md` heading, the `CLAUDE.md → AGENTS.md` symlink, and `install.sh`'s
-  hand-written copy lists vs the actual source tree. It parses `install.sh` textually, so it
-  fails loudly (pointing at the loop it could not find) if the installer is restructured.
+  hand-written copy lists vs the actual source tree — including that every top-level file
+  beside `SKILL.md` is referenced somewhere in the installer, since those are copied by
+  standalone `cp` lines rather than by one of the three loops. It parses `install.sh`
+  textually, so it fails loudly (pointing at the loop it could not find) if the installer is
+  restructured. **Adding a file to the skill tree without adding it to `install.sh` fails
+  here**; installing it with the wrong content fails in `test_install.py`.
+- **`test_runner_templates.py`** — runs `e2e_llm.py`'s runner command templates against a
+  **fake CLI** on `PATH` to check the parts that need no model: that the `$(printf …)`
+  concatenation arrives as a single argument (a quoting slip word-splits it) and that the
+  assembled prompt carries both files under their headers. It does not verify that any real
+  CLI accepts the flags — `RUNNERS.md`'s verification table is the authority on that.
 - **`e2e_llm.py`** — the same engine wired to real LLM CLI runners; **not** collected by
   `unittest` (no `test_` prefix). `DP_E2E_LLM_CLI` picks the CLI (`claude` default, `gemini`),
   `DP_E2E_LLM_MODEL` overrides the model. Three gates — `DP_E2E_LLM` unset, the CLI missing

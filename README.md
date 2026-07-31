@@ -258,13 +258,16 @@ dependencies:
   roles `cat` a canned result), exercising the whole plumbing (run-stage, git delta,
   boundary, manifest, review diff, manifest-scoped commit) for both the TDD and legacy flows.
   Still no LLM.
-- **`test_install.py`** — smoke tests for `install.sh`: the canonical `.agents/` tree is
-  complete, the `.claude/` mirror is a real copy of it, the installed driver self-reports
-  the source version, no config is created, and a second run converges (the `.gitignore`
-  append is the classic non-idempotent spot). Needs `bash`.
+- **`test_install.py`** — smoke tests for `install.sh`: every installed file hash-matches the
+  source file it must be a copy of (not just "a file exists there"), the `.claude/` mirror is
+  a real copy, the installed driver self-reports the source version, no config is created,
+  and a second run converges (the `.gitignore` append is the classic non-idempotent spot).
+  Needs `bash`.
 - **`test_repo_consistency.py`** — repository invariants that drift silently: `__version__`
   matches the newest `CHANGELOG.md` entry, `CLAUDE.md` still symlinks to `AGENTS.md`, and
   `install.sh`'s hand-written copy lists still match the source tree.
+- **`test_runner_templates.py`** — shell-level checks of `e2e_llm.py`'s runner command
+  templates against a fake CLI: quoting and prompt assembly, with no model involved.
 - **`e2e_llm.py`** — the same engine wired to **real LLM CLI runners** (`claude` by default,
   `gemini` with `DP_E2E_LLM_CLI=gemini`); opt-in, and every gate exits 0, so it is a clean
   no-op when the CLI or its API key is missing.

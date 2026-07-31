@@ -7,6 +7,9 @@ name: e2e (real LLM)
 #   * the run drives a real LLM, so a failure can mean "the model wasn't good
 #     enough today" rather than "dev-pipeline regressed". Treat it as a signal
 #     to read, not a gate to block on.
+# "Not a gate" is enforced by never adding it as a required check — NOT by
+# swallowing its exit code. A failing run must go red, or the scheduled run
+# produces no notification and the signal is worthless.
 on:
   workflow_dispatch:
     inputs:
@@ -34,10 +37,6 @@ jobs:
     env:
       DP_E2E_LLM: '1'
       DP_E2E_LLM_CLI: gemini
-      # notdd (implementation -> test -> review) is the default: it is three
-      # agentic sessions instead of TDD's five, which matters on a free-tier
-      # Flash model that has to keep to the schema and the role boundaries.
-      DP_E2E_LLM_MODE: ${{ inputs.mode || 'notdd' }}
       DP_E2E_LLM_MODEL: ${{ inputs.model }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
@@ -48,30 +47,67 @@ jobs:
         with:
           python-version: '3.13'
 
+      # Everything below is skipped without the secret, so an unconfigured repo
+      # runs nothing at all rather than installing a CLI it will never invoke.
+      # `secrets` is not allowed in a step-level `if`, so surface it as an output.
+      - name: Check for the API key
+        id: key
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No GEMINI_API_KEY secret configured — skipping." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.key.outputs.present == 'true'
         with:
           node-version: '22'
 
+      # Pinned: this CLI is then run with --yolo (arbitrary tool execution) in a
+      # job that holds an API key, so an unpinned `latest` would let a new
+      # upstream release change what executes here without a commit.
       - name: Install the Gemini CLI
-        run: npm install -g @google/gemini-cli
+        if: steps.key.outputs.present == 'true'
+        run: npm install -g @google/gemini-cli@0.30.0
 
-      # e2e_llm.py gates on DP_E2E_LLM, the CLI being on PATH, and the API key
-      # being set — each exiting 0. With no GEMINI_API_KEY secret configured
-      # this step is a clean no-op, which is what lets the workflow be merged
-      # before anyone sets the secret up.
+      # NOT continue-on-error: the run must go red when it fails. This workflow
+      # has no pull_request trigger and is not a required check, so a red run
+      # blocks nothing — but it is the only thing that produces a notification
+      # for a scheduled run, and a permanently-green weekly job is not a signal.
+      # (e2e_llm.py's own three gates each exit 0, so "not configured" is still
+      # a pass; only a genuine pipeline failure is red.)
       - name: Run the real-LLM pipeline
         id: run
-        continue-on-error: true
+        if: steps.key.outputs.present == 'true'
         run: |
-          python3 agents/dev-pipeline-tools/test/e2e_llm.py "$DP_E2E_LLM_MODE" \
+          python3 agents/dev-pipeline-tools/test/e2e_llm.py "${MODE:-notdd}" \
             2>&1 | tee run.log
           exit "${PIPESTATUS[0]}"
+        env:
+          # notdd (implementation -> test -> review) is three agentic sessions
+          # instead of TDD's five, which matters on a free-tier Flash model that
+          # still has to satisfy the schemas and the role boundaries.
+          MODE: ${{ inputs.mode || 'notdd' }}
+
+      # The one failure this workflow exists to catch is also the one where the
+      # log matters, and the harness's own "kept scratch dir for inspection"
+      # affordance dies with the runner VM — so persist what there is.
+      - name: Upload the run log
+        if: always() && steps.key.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-llm-run-log
+          path: run.log
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Summarize
-        if: always()
+        if: always() && steps.key.outputs.present == 'true'
         run: |
           {
-            echo "## Real-LLM e2e — \`${DP_E2E_LLM_CLI}\`, mode \`${DP_E2E_LLM_MODE}\`"
+            echo "## Real-LLM e2e — \`${DP_E2E_LLM_CLI}\`, mode \`${MODE}\`"
             echo
             echo "Outcome: **${{ steps.run.outcome }}**"
             echo
@@ -79,5 +115,7 @@ jobs:
             tail -n 40 run.log 2>/dev/null || echo '(no output captured)'
             echo '```'
             echo
-            echo "_Non-blocking by design: a real-LLM failure can be model quality, not a regression._"
+            echo "_A failure here can be model quality rather than a regression — read it, do not treat it as a merge gate._"
           } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MODE: ${{ inputs.mode || 'notdd' }}

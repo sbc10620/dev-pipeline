@@ -92,6 +92,60 @@ what its log looks like). The first green run of the workflow is what promotes t
 Note that gemini's `--yolo` is all-or-nothing like cline's `--auto-approve`: a gemini
 tester/reviewer has **no hard read-only sandbox**, accepted here only because the CI
 target is a scratch project in a disposable runner.
+**Fixed — findings from an adversarial review of the above, before release.** Six
+were real, and the first two were the kind that make the whole change worthless:
+
+- **`test_install.py` proved nothing about install fidelity.** It checked that every
+  expected *filename* existed, and hashed the `.claude/` mirror against the canonical
+  tree — but that mirror is a `cp -R` of the very tree it was compared to, so the
+  digest was structurally incapable of failing. Demonstrated by sabotage: an
+  `install.sh` that copies `init.md`'s **content** over all twelve `states/*.md`
+  filenames — a completely non-functional install, since every state transition would
+  then run `init.md`'s procedure — passed all thirteen tests. Every installed file is
+  now hash-compared to the specific source file it must be a copy of, plus a check that
+  nothing unexpected is installed. The three sabotages (wrong content, empty file,
+  missing file) all fail now.
+- **The e2e workflow could never report a failure.** `continue-on-error: true` sets the
+  step's conclusion to `success`, so the job and the whole run were green regardless;
+  GitHub only notifies on scheduled-workflow *failure*, so a weekly run that caught a
+  genuine regression would have sent nothing and shown a green check. "Not a gate" is
+  now enforced by never making it a required check — not by swallowing the exit code.
+- **`states/update_config.md` had not been updated for gemini**, violating this repo's
+  own cross-file consistency rule. It still asserted that everything in `RUNNERS.md` is
+  verified, and enumerated the sandbox caveats for claude/codex/cline only — so a user
+  with only `gemini` on `PATH` would have been recommended an explicitly-unverified,
+  unsandboxed reviewer *without* the acknowledgement the same prose mandates for cline
+  in the identical situation.
+- **The workflow was not the "clean no-op" the notes claimed** — it installed the Gemini
+  CLI unconditionally, before any gate, so a registry outage reddened it weekly even with
+  no secret configured. The install is now gated on the secret and pinned to a version
+  (it is run with `--yolo` in a job holding an API key; an unpinned `latest` lets an
+  upstream release change what executes there without a commit here).
+- **Diagnostics were discarded on the one failure that matters.** `run.log` is now
+  uploaded as an artifact; the harness's own "kept scratch dir for inspection" affordance
+  is dead in CI, since that directory dies with the runner.
+- **`AGENTS.md`'s "add a file to the installed tree and this is what fails" was false**
+  for a file added beside `SKILL.md` — those are copied by standalone `cp` lines, and only
+  the three `for f in …` loops were checked. `test_repo_consistency.py` now also requires
+  every top-level skill file to be referenced in the installer. Also dropped a phantom
+  `DP_E2E_LLM_MODE` env var the harness never read, fixed a temp-dir leak when
+  `setUpClass` raises (`addClassCleanup`), stopped `cancel-in-progress` from applying to
+  `main`, and switched the shell lint to `git ls-files '*.sh'` so a second script can't be
+  silently unlinted.
+
+**Added — `test_runner_templates.py`.** The initial commit of this release claimed the gemini
+templates' shell quoting had been checked against a fake CLI, but committed no test for
+it, leaving the claim unreproducible. That check is now a real test: it puts a fake CLI
+on `PATH` and asserts the `$(printf …)` concatenation arrives as **one** argument (a
+quoting slip word-splits the prompt) and that the assembled prompt carries both files
+under their headers. It also pins the claude templates against their pre-refactor strings.
+Note this still verifies no real CLI's flags — `RUNNERS.md` remains the authority there.
+
+One review finding was **not** acted on: the workflows pin first-party actions to mutable
+major tags (`actions/checkout@v4`). SHA-pinning is the hardened practice, but with no
+Dependabot in this repo a pinned SHA never receives security updates, which trades one
+risk for a worse one. Revisit if dependency automation is added.
+
 ## [7.8.0] - 2026-07-31
 
 Neither the implementor nor the reviewer had any instruction about performance. Both roles

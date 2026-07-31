@@ -41,15 +41,36 @@ def install(dest):
     )
 
 
-def expected_skill_files():
-    """The file set install.sh promises, derived from the source tree rather
-    than hardcoded — so adding a state/schema updates this automatically (and
-    test_repo_consistency.py separately proves install.sh's own list matches)."""
-    files = {"SKILL.md", "driver.py", "config.example.json", "RUNNERS.md"}
-    files |= {f"agents/{p.name}" for p in (SOURCE_SKILL / "agents").glob("dp-*.md")}
-    files |= {f"states/{p.name}" for p in (SOURCE_SKILL / "states").glob("*.md")}
-    files |= {f"schemas/{p.name}" for p in (SOURCE_TOOLS / "schemas").glob("*.json")}
-    return files
+def expected_skill_tree():
+    """The exact tree install.sh must produce: installed relative path -> the
+    sha256 of the SOURCE file it must be a copy of.
+
+    Derived from the source tree rather than hardcoded, so adding a state or
+    schema updates the expectation automatically (test_repo_consistency.py
+    separately proves install.sh's own copy lists match that same tree).
+
+    Mapping to source *content*, not just to names, is the point: an installer
+    that creates every expected filename with the wrong bytes — the whole tree
+    copied from one source file, or truncated to empty — is indistinguishable
+    from a correct one if you only check existence.
+    """
+    tree = {
+        "SKILL.md": SOURCE_SKILL / "SKILL.md",
+        "driver.py": SOURCE_TOOLS / "driver.py",
+        "config.example.json": SOURCE_TOOLS / "config.example.json",
+        "RUNNERS.md": SOURCE_TOOLS / "RUNNERS.md",
+    }
+    for p in (SOURCE_SKILL / "agents").glob("dp-*.md"):
+        tree[f"agents/{p.name}"] = p
+    for p in (SOURCE_SKILL / "states").glob("*.md"):
+        tree[f"states/{p.name}"] = p
+    for p in (SOURCE_TOOLS / "schemas").glob("*.json"):
+        tree[f"schemas/{p.name}"] = p
+    return {rel: digest(src) for rel, src in tree.items()}
+
+
+def digest(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
 def tree_digest(root):
@@ -58,7 +79,7 @@ def tree_digest(root):
     for p in sorted(pathlib.Path(root).rglob("*")):
         if p.is_file():
             rel = p.relative_to(root).as_posix()
-            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            out[rel] = digest(p)
     return out
 
 
@@ -68,21 +89,38 @@ class InstallTestCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._tmp = tempfile.TemporaryDirectory(prefix="dp-install-")
-        cls.dest = pathlib.Path(cls._tmp.name)
+        tmp = tempfile.TemporaryDirectory(prefix="dp-install-")
+        # addClassCleanup, not tearDownClass: tearDownClass does not run if
+        # setUpClass raises, which would leak the directory on any install error.
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dest = pathlib.Path(tmp.name)
         cls.proc = install(cls.dest)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._tmp.cleanup()
 
     def test_exits_clean(self):
         self.assertEqual(0, self.proc.returncode, self.proc.stderr)
 
     def test_canonical_skill_tree_is_complete(self):
         skill = self.dest / SKILL_REL
-        missing = sorted(f for f in expected_skill_files() if not (skill / f).is_file())
+        missing = sorted(f for f in expected_skill_tree() if not (skill / f).is_file())
         self.assertEqual([], missing)
+
+    def test_installed_files_are_copies_of_their_source(self):
+        """Every installed file must hash-match the source file it came from.
+
+        Existence alone is not enough: `cp` the wrong source, or an empty file,
+        under the right name and a names-only check still passes.
+        """
+        skill = self.dest / SKILL_REL
+        wrong = sorted(
+            rel for rel, want in expected_skill_tree().items()
+            if not (skill / rel).is_file() or digest(skill / rel) != want
+        )
+        self.assertEqual([], wrong)
+
+    def test_no_unexpected_files_installed(self):
+        """The installed tree is exactly the expected set — nothing extra."""
+        self.assertEqual(
+            sorted(expected_skill_tree()), sorted(tree_digest(self.dest / SKILL_REL)))
 
     def test_claude_mirror_is_a_real_copy(self):
         claude = self.dest / CLAUDE_REL

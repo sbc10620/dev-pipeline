@@ -10,7 +10,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on the default branch: doing so can leave a commit on
+  # main with no CI result at all. Superseding PR pushes are fine to cancel.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   tests:
@@ -48,8 +50,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Discovered, not named: a second script added later would otherwise be
+      # silently unlinted.
       - name: Syntax check
-        run: bash -n install.sh
+        run: git ls-files '*.sh' | xargs -r -n1 bash -n
 
       - name: shellcheck
-        run: shellcheck install.sh
+        run: git ls-files '*.sh' | xargs -r shellcheck

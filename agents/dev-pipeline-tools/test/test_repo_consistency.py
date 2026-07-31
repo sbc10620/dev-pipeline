@@ -116,6 +116,22 @@ class InstallerFileListTestCase(unittest.TestCase):
         actual = sorted(p.name for p in (SOURCE_TOOLS / "schemas").glob("*.json"))
         self.assertEqual(actual, sorted(listed))
 
+    def test_every_top_level_skill_file_is_installed(self):
+        """The loops above only cover agents/, states/ and schemas/. A file added
+        beside SKILL.md is copied by a standalone `cp` line, so nothing else would
+        notice it never being added to the installer — it would simply be absent
+        from every install while the rest of the suite stayed green."""
+        text = INSTALL_SH.read_text()
+        missing = sorted(
+            p.name for p in SOURCE_SKILL.iterdir()
+            if p.is_file() and p.name not in text
+        )
+        self.assertEqual(
+            [], missing,
+            "top-level skill files not referenced anywhere in install.sh — add a "
+            "`cp` line for them, or they will be missing from every install",
+        )
+
     def test_progress_echo_counts_match(self):
         """The `(N files)` in the installer's output is hand-written; keep it honest."""
         text = INSTALL_SH.read_text()
