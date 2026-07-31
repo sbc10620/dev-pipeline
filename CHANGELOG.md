@@ -71,6 +71,17 @@ prompt's criteria (never skip one, never instruct an approval), and the plan sta
 drafting. `states/update_config.md`'s optional `plan_reviewer` bullet now says a `focus` set there
 is just a starting default.
 
+**Added — `--update-config` now offers the `plan_reviewer` runner in its batch.** It was
+mentioned only if the user brought it up first, so `--plan-review` almost always paid a one-time
+setup round-trip on first use. `states/update_config.md` §Step 3 now recommends
+`runners.plan_reviewer` alongside the other four (read-only tools, `bash`/`subagent` preferred —
+it reads an untrusted `plan.md`), stated as declinable. The **runner only**: `focus` is
+`states/plan_review.md` §Step 2's, re-drafted per plan, so anything written here would just be
+overwritten. Verified against the driver that this keeps the role optional — a config carrying
+`runners.plan_reviewer` with no `llm.plan_reviewer` passes `validate-config` and is
+`config_complete`, while `review-plan` still requires the focus that Step 2 supplies.
+`plan_review.md` [Step 1] remains the fallback for a user who declines, or an existing project.
+
 **Hardening, from an adversarial review of the two changes above.**
 - **The host's command cap, not the driver's `timeout`, is what kills a long foreground call.**
   The foreground default is now prefaced with "raise your host's command cap first", names a

@@ -65,7 +65,7 @@ The bootstrapped config starts **incomplete** (runners are the `unconfigured` se
 
 Config lives in `.dev-pipeline/dev-pipeline.config.json`. Normally you set it through `--update-config` (see Installation), which recommends values and writes them via `driver apply-config` (validated, atomic, re-runnable). The three tester instructions are **required** — the tester will never infer or guess commands. `runners` (shown below fully configured) starts as an `"unconfigured"` sentinel per role. You can also hand-edit this file directly.
 
-`plan_reviewer` (see Roles) is the one **opt-in** role — it's absent from the example below and from a freshly bootstrapped config, and never affects `config_complete`. Its runner is configured separately, scoped to just its own keys, the first time you run `--plan-review`; its `focus` is re-drafted for the plan under review (with your approval) on every invocation.
+`plan_reviewer` (see Roles) is the one **opt-in** role — it's absent from the example below and from a freshly bootstrapped config, and never affects `config_complete`. Its runner is offered — and easy to decline — in the `--update-config` batch, and otherwise configured the first time you run `--plan-review`, scoped to just its own keys; its `focus` is re-drafted for the plan under review (with your approval) on every invocation.
 
 ```json
 {
@@ -154,7 +154,7 @@ From a host with the skill installed (Claude Code, Cline, …), with your projec
 /dev-pipeline --help
 ```
 
-`--plan-review` is **not** a pipeline stage — it never creates a run, never touches `plan.md`, and never chains into planning/config-gate/init. It's an on-demand second opinion on a spec you're about to commit to, backed by the opt-in `plan_reviewer` role (see Roles below) — its runner configured once, the first time you use it, and its `focus` re-drafted for the plan under review (your approval, then a scoped config write) on every invocation.
+`--plan-review` is **not** a pipeline stage — it never creates a run, never touches `plan.md`, and never chains into planning/config-gate/init. It's an on-demand second opinion on a spec you're about to commit to, backed by the opt-in `plan_reviewer` role (see Roles below) — its runner configured once (offered in the `--update-config` batch, or on first use if you declined), and its `focus` re-drafted for the plan under review (your approval, then a scoped config write) on every invocation.
 
 A plan the planner writes for you (`--request`) is saved to
 `.dev-pipeline/plans/<YYYYMMDD>-<slug>.md` (gitignored, local-only, one per request —

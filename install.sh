@@ -265,5 +265,5 @@ echo "       headless with only its scoped tools. Run dev-pipeline in a sandboxe
 echo ""
 echo "  3. (optional) /dev-pipeline --plan-review plan.md — a standalone, read-only adversarial"
 echo "       review of a plan.md before you run it. Never runs automatically; its runner is"
-echo "       configured on first use (its focus is re-drafted per plan, with your approval),"
-echo "       and it does not affect the config above."
+echo "       offered by --update-config (declinable) or set on first use, its focus is"
+echo "       re-drafted per plan with your approval, and it never affects the config above."
