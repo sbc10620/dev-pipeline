@@ -160,7 +160,7 @@ before the exact commands here are pasteable, not just re-verifying.
 - `claude`: logged in (`claude auth` / API key configured); `--model` names a model your account can use.
 - `codex`: model/provider configured in `~/.codex/config.toml` (or pass `-c model=…`); if the project directory is not a git-trusted repo, `--skip-git-repo-check` is required (see below) or run `codex` once interactively to trust it. The templates below also pass `-c model_reasoning_summary=auto` for live log content (see Log strategy) — verified on `gpt-5.4-mini`; whether a model/provider that doesn't support reasoning summaries treats this as a harmless no-op or an error is untested, so drop the flag if your configured model rejects it.
 - `cline`: `cline auth` once to configure a provider/model; `--auto-approve true` skips the interactive approval prompts a headless run can't answer.
-- `gemini`: install with `npm i -g @google/gemini-cli`; authenticate with `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in the environment — the interactive Google sign-in flow is not usable headlessly. Free-tier keys (Google AI Studio) cover **Flash and Flash-Lite only** since Pro left the free tier in April 2026, at roughly 10–15 requests/minute and 1,500/day; one pipeline run costs on the order of 50–150 requests, so budget accordingly. A key's tier follows its **Cloud project**, not the Google account — a project with billing linked loses the free allowance entirely.
+- `gemini`: install with `npm i -g @google/gemini-cli@0.53.0` — pin it, and keep the pin in step with `.github/workflows/e2e-llm.yml`, which is what promotes the templates below out of ⚠️ unverified; a green run against a different version certifies nothing about yours. Authenticate with `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in the environment — the interactive Google sign-in flow is not usable headlessly. Free-tier keys (Google AI Studio) cover **Flash and Flash-Lite only** since Pro left the free tier in April 2026, at roughly 10–15 requests/minute and 1,500/day; one pipeline run costs on the order of 50–150 requests, so budget accordingly. A key's tier follows its **Cloud project**, not the Google account — a project with billing linked loses the free allowance entirely.
 
 **Known limitation, not addressed here (2026-07-12):** on this machine's local
 `~/.codex/config.toml` (`model_reasoning_effort = "low"`, model `gpt-5.4-mini`),
@@ -278,7 +278,7 @@ See Security above: no hard sandbox for cline.
 
 Not a pipeline stage — invoked on demand via `/dev-pipeline --plan-review <plan.md>` / `driver review-plan` (see AGENTS.md), never automatically during planning or a run. Same shape and same read-only sandbox rationale as the reviewer above: it Reads `plan.md` and, at most, the repo it references, and must never edit `plan.md` itself. Unlike every other role, it is **opt-in** — `runners.plan_reviewer` / `llm.plan_reviewer` are absent from a freshly bootstrapped config and do not affect `config_complete`; add them (via `--update-config`, or the one-time prompt `--plan-review` shows) only once you actually want a second opinion on a plan.
 
-Only the **claude** template below has been run through the real `driver review-plan` (see "Verified combinations"); the **codex** and **cline** templates are unverified for this role — they're carried over from the reviewer templates by the same command-shape reasoning, not confirmed to actually work with `review-plan`'s inputs (`plan_path` + `plan_reviewer_config`, no `changes_diff`).
+Only the **claude** template below has been run through the real `driver review-plan` (see "Verified combinations"); the **codex**, **cline** and **gemini** templates are unverified for this role — they're carried over from the reviewer templates by the same command-shape reasoning, not confirmed to actually work with `review-plan`'s inputs (`plan_path` + `plan_reviewer_config`, no `changes_diff`).
 
 **claude**
 ```json
@@ -288,6 +288,11 @@ Only the **claude** template below has been run through the real `driver review-
 **codex**
 ```json
 { "type": "bash", "command": "codex exec -s read-only -C {project_root} --skip-git-repo-check -c model_reasoning_summary=auto -o {output_file} \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null", "normalizer": "default" }
+```
+
+**gemini** — ⚠️ unverified for this role *and* no hard read-only sandbox (see Security); prefer claude/codex.
+```json
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
 ```
 
 **cline** — ⚠️ no hard read-only sandbox (see Security); prefer claude/codex.

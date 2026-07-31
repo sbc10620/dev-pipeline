@@ -65,12 +65,17 @@ jobs:
         with:
           node-version: '22'
 
-      # Pinned: this CLI is then run with --yolo (arbitrary tool execution) in a
-      # job that holds an API key, so an unpinned `latest` would let a new
-      # upstream release change what executes here without a commit.
+      # Pinned: this CLI is run with --yolo (arbitrary tool execution) in a job
+      # that holds an API key, so an unpinned `latest` would let a new upstream
+      # release change what executes here without a commit.
+      #
+      # Keep this in step with RUNNERS.md's Prerequisites. This workflow is what
+      # promotes the ⚠️ unverified gemini templates, so a run that goes green
+      # against a stale CLI would certify flags against a version nobody uses —
+      # bump it deliberately, and re-check the templates when you do.
       - name: Install the Gemini CLI
         if: steps.key.outputs.present == 'true'
-        run: npm install -g @google/gemini-cli@0.30.0
+        run: npm install -g @google/gemini-cli@0.53.0
 
       # NOT continue-on-error: the run must go red when it fails. This workflow
       # has no pull_request trigger and is not a required check, so a red run

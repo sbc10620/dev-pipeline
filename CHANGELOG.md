@@ -92,6 +92,7 @@ what its log looks like). The first green run of the workflow is what promotes t
 Note that gemini's `--yolo` is all-or-nothing like cline's `--auto-approve`: a gemini
 tester/reviewer has **no hard read-only sandbox**, accepted here only because the CI
 target is a scratch project in a disposable runner.
+
 **Fixed — findings from an adversarial review of the above, before release.** Six
 were real, and the first two were the kind that make the whole change worthless:
 
@@ -145,6 +146,38 @@ One review finding was **not** acted on: the workflows pin first-party actions t
 major tags (`actions/checkout@v4`). SHA-pinning is the hardened practice, but with no
 Dependabot in this repo a pinned SHA never receives security updates, which trades one
 risk for a worse one. Revisit if dependency automation is added.
+
+**Fixed — a second adversarial review, of the fixes above.** Two of them carried the
+same shape of blind spot they were meant to remove, which is the whole reason the
+round was worth running:
+
+- **A symlinked install passed every "content" check.** `digest()` reads bytes and
+  `tree_digest()` filters on `is_file()` — both follow symlinks — and `cp -R`
+  propagates a symlink into the `.claude/` mirror, whose test only asserted the top
+  *directory* is not one. So an `install.sh` using `ln -s` instead of `cp` was green on
+  all 15 tests, while producing an install that breaks the moment the source repo moves
+  — the exact property the installer exists to provide. Hash equality is necessary, not
+  sufficient: there is now an explicit no-symlinks assertion over both trees, plus an
+  end-to-end test that installs from a throwaway copy of the repo, **deletes that copy**,
+  and runs the installed driver.
+- **The "add a file and this fails" guarantee was still false.** The check was
+  `p.name not in <entire install.sh text>`, and the installer's usage heredoc happens to
+  mention both `AGENTS.md` and `SKILL.md` — so a top-level file with either name looked
+  installed while not being. It now matches against the installer's actual `cp` **source
+  arguments** (resolving the two indirected `cp "${VAR}"` forms), and covers the tools
+  directory as well as the skill directory, since `driver.py`/`RUNNERS.md`/
+  `config.example.json` install from outside the skill tree.
+
+Also: restored a blank line the rebase dropped before this section's heading (it had
+merged two paragraphs and swallowed a sub-heading); corrected `states/update_config.md`,
+whose new caveat asserted the unverified templates were "currently all `gemini` ones"
+when `RUNNERS.md` had already marked codex's and cline's `plan_reviewer` templates
+unverified too — it now tells the reader to check the individual entry; added the
+matching checklist item; added the missing **gemini `plan_reviewer` template**, whose
+absence was silent rather than flagged now that `--update-config` offers that runner by
+default; and bumped the workflow's CLI pin from `0.30.0` (February) to `0.53.0`, since
+this workflow is what promotes the unverified templates and a green run against a
+five-month-old CLI would certify flags nobody is using.
 
 ## [7.8.0] - 2026-07-31
 

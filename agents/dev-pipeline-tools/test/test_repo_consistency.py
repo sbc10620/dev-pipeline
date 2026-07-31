@@ -29,6 +29,13 @@ SOURCE_TOOLS = REPO_ROOT / "agents" / "dev-pipeline-tools"
 # `## [X.Y.Z] - YYYY-MM-DD`, the Keep a Changelog heading this repo uses.
 RELEASE_HEADING = re.compile(r"^## \[(\d+\.\d+\.\d+)\] - (\d{4}-\d{2}-\d{2})\s*$", re.M)
 
+# Extensions a top-level source file must be wired into install.sh for. Scoped so
+# the tools dir's test/ helpers and any stray dotfile don't register as shippable.
+TOP_LEVEL_SUFFIXES = {".md", ".py", ".json"}
+
+# `cp "${SOURCE_TOOLS}/driver.py" "${SKILLS_DST}/driver.py"` -> driver.py
+CP_SOURCE = re.compile(r'^\s*cp\s+"\$\{[A-Z_]+\}/([^"]+)"', re.M)
+
 
 def driver_version():
     """Read __version__ as text — never import driver.py.
@@ -64,6 +71,22 @@ def install_sh_loop(anchor):
             "(did the installer's structure change?)"
         )
     return [w.strip("'\"") for w in m.group(1).split()]
+
+
+def copied_source_basenames():
+    """Basenames of every file install.sh copies via a literal `cp "${VAR}/path"`.
+
+    Also picks up the indirected copies (`cp "${CONFIG_EXAMPLE}" …`), whose source
+    is a variable rather than a path, by resolving the assignment.
+    """
+    text = INSTALL_SH.read_text()
+    names = {pathlib.PurePosixPath(m.group(1)).name for m in CP_SOURCE.finditer(text)}
+    # cp "${CONFIG_EXAMPLE}" … / cp "${RUNNERS_CATALOG}" … -> follow the assignment
+    for var in re.findall(r'^\s*cp\s+"\$\{([A-Z_]+)\}"\s', text, re.M):
+        assign = re.search(r'^%s="\$\{[A-Z_]+\}/([^"]+)"' % var, text, re.M)
+        if assign:
+            names.add(pathlib.PurePosixPath(assign.group(1)).name)
+    return names
 
 
 class VersionConsistencyTestCase(unittest.TestCase):
@@ -116,21 +139,33 @@ class InstallerFileListTestCase(unittest.TestCase):
         actual = sorted(p.name for p in (SOURCE_TOOLS / "schemas").glob("*.json"))
         self.assertEqual(actual, sorted(listed))
 
-    def test_every_top_level_skill_file_is_installed(self):
-        """The loops above only cover agents/, states/ and schemas/. A file added
-        beside SKILL.md is copied by a standalone `cp` line, so nothing else would
-        notice it never being added to the installer — it would simply be absent
-        from every install while the rest of the suite stayed green."""
-        text = INSTALL_SH.read_text()
-        missing = sorted(
-            p.name for p in SOURCE_SKILL.iterdir()
-            if p.is_file() and p.name not in text
-        )
-        self.assertEqual(
-            [], missing,
-            "top-level skill files not referenced anywhere in install.sh — add a "
-            "`cp` line for them, or they will be missing from every install",
-        )
+    def test_every_top_level_source_file_is_installed(self):
+        """The loops above only cover agents/, states/ and schemas/. Files copied
+        by a standalone `cp` line — `SKILL.md` from the skill dir, and `driver.py`
+        / `config.example.json` / `RUNNERS.md` from the tools dir — are covered by
+        nothing else, so one added and never wired into the installer would simply
+        be absent from every install while the whole suite stayed green.
+
+        Matched against the installer's actual `cp` SOURCE arguments, not against
+        its full text: a substring search over the whole script is satisfied by any
+        incidental mention, and install.sh's usage heredoc happens to contain both
+        `AGENTS.md` and `SKILL.md` — so a file with either name would have looked
+        installed while not being.
+        """
+        copied = copied_source_basenames()
+        expected = [(SOURCE_SKILL, "skill dir"), (SOURCE_TOOLS, "tools dir")]
+        for src_dir, label in expected:
+            with self.subTest(dir=label):
+                missing = sorted(
+                    p.name for p in src_dir.iterdir()
+                    if p.is_file() and p.suffix in TOP_LEVEL_SUFFIXES
+                    and p.name not in copied
+                )
+                self.assertEqual(
+                    [], missing,
+                    f"top-level files in the {label} that no `cp` line in install.sh "
+                    "copies — wire them up, or they are missing from every install",
+                )
 
     def test_progress_echo_counts_match(self):
         """The `(N files)` in the installer's output is hand-written; keep it honest."""

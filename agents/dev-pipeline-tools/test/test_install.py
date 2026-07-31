@@ -117,6 +117,45 @@ class InstallTestCase(unittest.TestCase):
         )
         self.assertEqual([], wrong)
 
+    def test_installed_files_are_real_files_not_symlinks(self):
+        """A symlink back into the source repo passes every content check —
+        `read_bytes()` and `is_file()` both follow it — while defeating the whole
+        point of installing: the copy must keep working with the source repo
+        absent (AGENTS.md, "Installation"). Hash equality is necessary but not
+        sufficient; this is the other half.
+        """
+        for root in (self.dest / SKILL_REL, self.dest / CLAUDE_REL):
+            links = sorted(
+                p.relative_to(root).as_posix()
+                for p in root.rglob("*") if p.is_symlink()
+            )
+            with self.subTest(tree=root.name):
+                self.assertEqual([], links)
+
+    def test_install_survives_the_source_repo_being_unreachable(self):
+        """The end-to-end version of the check above: an install that only works
+        while the source tree is readable is not an install."""
+        staging = self.dest.parent / "dp-src-copy"
+        if staging.exists():
+            shutil.rmtree(staging)
+        shutil.copytree(REPO_ROOT, staging, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        self.addCleanup(shutil.rmtree, staging, True)
+
+        target = self.dest.parent / "dp-detached-target"
+        target.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, target, True)
+        self.assertEqual(0, subprocess.run(
+            ["bash", str(staging / "install.sh"), str(target)],
+            capture_output=True, text=True).returncode)
+
+        shutil.rmtree(staging)  # the source is now gone
+        proc = subprocess.run(
+            [sys.executable, str(target / SKILL_REL / "driver.py"), "--version"],
+            capture_output=True, text=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(f"dev-pipeline {driver_version()}", proc.stdout.strip())
+
     def test_no_unexpected_files_installed(self):
         """The installed tree is exactly the expected set — nothing extra."""
         self.assertEqual(
