@@ -76,7 +76,12 @@ Three things fall out of it:
   role's contract input. `AGENTS.md`'s trust model says so directly instead of carving an exception.
 `llm.plan_reviewer.focus` remains supported as an optional **fallback default** — an existing setup
 keeps working unchanged, and a flag simply overrides it; `review-plan` errors only when neither
-exists, with a message naming the flag. Per-review audit improves too: the exact focus used lands
+exists, with a message naming the flag. Note that **no flow writes that fallback** any more:
+`bootstrap-config` seeds no `plan_reviewer`, `--update-config` recommends the runner alone, and
+`--plan-review` passes a flag every time — so it exists only in a pre-7.8.0 config or where
+someone set it deliberately, and it is reachable only by invoking `driver review-plan` directly
+(CI, manual) with no flag. `AGENTS.md`/`README.md`/`update_config.md` say so plainly rather than
+describing it as a project setting one would normally configure. Per-review audit improves too: the exact focus used lands
 in `plan-reviews/<id>/stage-input.json` and the assembled prompt, so every review keeps its own,
 where config only ever held the last one. Seven tests in `test_driver.py` cover override,
 inline flag, runner-only config, the neither-source error, empty/placeholder rejection, an

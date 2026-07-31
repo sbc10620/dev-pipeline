@@ -137,7 +137,7 @@ For a bash runner the driver runs and validates; for a subagent/main-session run
 | `llm.test_implementor.framework_instruction` | TDD | Test framework + where/how tests are written |
 | `llm.test_implementor.test_paths` | TDD | Globs matching test files only — the role boundary (e.g. `["tests/**"]`) |
 | `llm.reviewer.scope` | No | Review scope for a codex reviewer runner (if configured): `working-tree` (default), `branch`, `auto` |
-| `llm.plan_reviewer.focus` | Optional | Fallback default for what the standalone `--plan-review` role emphasizes. Normally unset (7.8.0): the focus is drafted per plan and passed as `review-plan --focus-file`, never stored — this key only supplies a default when no flag is given |
+| `llm.plan_reviewer.focus` | Optional | **Fallback default only.** No flow ever writes it (7.8.0) — `/dev-pipeline --plan-review` drafts the focus per plan and passes it as `review-plan --focus-file`. Set it by hand (or via `apply-config`) if you invoke `driver review-plan` directly, e.g. from CI, with no flag; a flag always wins |
 
 ---
 
