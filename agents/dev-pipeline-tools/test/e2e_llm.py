@@ -61,20 +61,28 @@ def gemini_runners(model):
     """gemini has no --append-system-prompt-file, so it uses the same
     prompt-concatenation convention as codex/cline (RUNNERS.md).
 
-    `--yolo` is all-or-nothing (like cline's --auto-approve): the json roles get
-    NO hard read-only sandbox here. Acceptable for this scratch-project harness;
-    see RUNNERS.md Security before using a gemini reviewer on real code.
+    `--approval-mode` is per-role, not all-or-nothing: `yolo` auto-approves every
+    tool, `plan` is the CLI's own read-only mode. The reviewer gets `plan` — it
+    only reads. The tester keeps `yolo` because it must actually run the build and
+    test commands.
+
+    `--skip-trust` is mandatory headlessly: without it the CLI refuses to run in a
+    directory nobody has interactively trusted, exiting 55 — the same class of
+    trap as codex's `--skip-git-repo-check`.
     """
     prompt = r'''"$(printf '# System Prompt\n\n'; cat {system_file}; printf '\n\n# User Prompt\n\n'; cat {user_file})"'''
-    # `< /dev/null` for the same reason codex needs it: a headless run must not
-    # block on a CLI that reads stdin when it isn't closed.
-    base = "gemini --model " + model + " --yolo -p " + prompt + " < /dev/null"
-    redirected = base + " > {output_file}"
+
+    def cmd(approval, redirect=""):
+        # `< /dev/null` for the same reason codex needs it: a headless run must
+        # not block on a CLI that reads stdin when it isn't closed.
+        return ("gemini --model " + model + " --approval-mode " + approval +
+                " --skip-trust -p " + prompt + " < /dev/null" + redirect)
+
     return {
-        "implementor":      [{"type": "bash", "command": base}],
-        "test_implementor": [{"type": "bash", "command": base}],
-        "tester":   [{"type": "bash", "command": redirected, "normalizer": "default"}],
-        "reviewer": [{"type": "bash", "command": redirected, "normalizer": "default"}],
+        "implementor":      [{"type": "bash", "command": cmd("yolo")}],
+        "test_implementor": [{"type": "bash", "command": cmd("yolo")}],
+        "tester":   [{"type": "bash", "command": cmd("yolo", " > {output_file}"), "normalizer": "default"}],
+        "reviewer": [{"type": "bash", "command": cmd("plan", " > {output_file}"), "normalizer": "default"}],
     }
 
 

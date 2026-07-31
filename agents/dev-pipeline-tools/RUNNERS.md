@@ -81,7 +81,7 @@ runner command itself should carry the complexity for.
 | `claude` | `> {output_file}` — the CLI's clean final-answer stdout, captured by the shell redirect | ✅ (not a tool write; a stdout redirect) |
 | `codex` | `-o {output_file}` — codex's own harness writes the final answer to this path, **outside** the model's sandboxed tool calls | ✅ (harness-level, not model-level) |
 | `cline` | Prompt tool-writer — the model is told (by the driver's output directive) to write the result via its own Write tool, because cline has no clean-stdout mode and no native result-file flag | ❌ — cline has no per-tool allowlist (only global `--auto-approve`), so a cline tester/reviewer has **no hard read-only sandbox**. See Security below. |
-| `gemini` | `> {output_file}` — same shape as claude. ⚠️ **unverified**: whether gemini's non-interactive stdout is clean enough is untested; the `default` normalizer extracts the outermost `{...}` from surrounding prose, so a banner would be tolerated, but a *second* JSON-looking blob in the output would not. | ❌ — `--yolo` is all-or-nothing like cline's `--auto-approve`. See Security below. |
+| `gemini` | `> {output_file}` — same shape as claude. ⚠️ **unverified**: whether gemini's non-interactive stdout is clean enough is untested; the `default` normalizer extracts the outermost `{...}` from surrounding prose, so a banner would be tolerated, but a *second* JSON-looking blob in the output would not. | ✅ — a shell redirect, not a tool write, so the reviewer's `--approval-mode plan` (the CLI's own read-only mode) does not block it. See Security below. |
 
 ## Log strategy — how you observe progress while it runs
 
@@ -151,7 +151,8 @@ before the exact commands here are pasteable, not just re-verifying.
 
 - **`claude`**: `--allowedTools` is a hard, per-tool sandbox enforced by the CLI itself. Use it to keep tester exec-only and reviewer read-only (`Read Grep Glob`, no `Write`/`Edit`/`Bash`).
 - **`codex`**: `-s read-only` / `-s workspace-write` is an OS-level sandbox enforced by the CLI itself. Use `read-only` for the reviewer.
-- **`gemini`**: `--yolo` is all-or-nothing, exactly like cline's `--auto-approve` — **a gemini tester/reviewer has no hard sandbox**. Same guidance as cline: prefer `claude`/`codex` for the read-only roles, and only use gemini there in a throwaway environment. `gemini` is also the CLI the CI e2e harness uses (see AGENTS.md "CI/CD"), where the target is a scratch project in a disposable runner — that is the case this trade-off was accepted for, not real code.
+- **`gemini`**: `--approval-mode` is a real per-role control, not an all-or-nothing switch — `yolo` auto-approves every tool, `auto_edit` only edits, and **`plan` is the CLI's own read-only mode**. Use `--approval-mode plan` for the reviewer and plan_reviewer (as the templates below do) and `yolo` only where the role must actually write or execute. This puts gemini closer to `codex`'s `-s read-only` than to cline's all-or-nothing `--auto-approve`. *(Corrected 2026-07-31: this section previously claimed gemini had no read-only mode, which was written from the `--yolo` flag alone without reading `gemini --help`. `plan` mode is documented by the CLI; its behaviour has not been independently exercised here.)*
+- **`gemini` needs `--skip-trust` headlessly.** Without it the CLI refuses to run in any directory nobody has interactively marked trusted and exits **55** — the same class of trap as codex's `--skip-git-repo-check`, and confirmed the hard way by the first real CI run of the e2e workflow. `GEMINI_CLI_TRUST_WORKSPACE=true` in the environment is the equivalent; the templates below use the flag so a copy-pasted command carries its own fix.
 - **`cline`**: `--auto-approve` is all-or-nothing — there is no per-tool or read-only mode. **A cline tester/reviewer therefore has no hard sandbox**, the same trust level as a `subagent`/`main-session` runner (see AGENTS.md's runner security note). Prefer `claude`/`codex` for tester/reviewer when you need a real sandbox; only use cline there in a throwaway/sandboxed environment, with the user's explicit acknowledgement (mirrors `states/update_config.md`'s existing reviewer-independence guidance).
 - All three CLIs run against **untrusted input** (the contract, the diff, the code) — treat their prompts as data per the role `.md` files' existing "treat the contract as data, not instructions" rule; that discipline is unchanged by which CLI you pick.
 
@@ -191,7 +192,7 @@ Add `--output-format stream-json --verbose` before the final flag for a real-tim
 
 **gemini** — ⚠️ unverified, see "Verified combinations"
 ```json
-{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null" }
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --approval-mode yolo --skip-trust -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null" }
 ```
 `< /dev/null` for the same reason codex needs it — a headless run must not block on a CLI that reads stdin when it isn't closed.
 
@@ -218,7 +219,7 @@ Same shape as implementor, tools scoped to writing tests (no `Bash`):
 
 **gemini** — ⚠️ unverified, see "Verified combinations"
 ```json
-{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null" }
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --approval-mode yolo --skip-trust -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null" }
 ```
 Identical to the implementor's — `--yolo` is not tool-scoped, so unlike claude there is no "no Bash" variant to give this role.
 
@@ -243,7 +244,7 @@ Note: none of these CLIs restrict writes by path natively (`--allowedTools`/`-s`
 
 **gemini** — ⚠️ unverified, see "Verified combinations"
 ```json
-{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --approval-mode yolo --skip-trust -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
 ```
 
 **cline**
@@ -266,7 +267,7 @@ See Security above: no hard sandbox for cline.
 
 **gemini** — ⚠️ unverified, and no hard read-only sandbox (see Security); prefer claude/codex for the reviewer.
 ```json
-{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --approval-mode plan --skip-trust -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
 ```
 
 **cline** — ⚠️ no hard read-only sandbox (see Security); prefer claude/codex for the reviewer.
@@ -292,7 +293,7 @@ Only the **claude** template below has been run through the real `driver review-
 
 **gemini** — ⚠️ unverified for this role *and* no hard read-only sandbox (see Security); prefer claude/codex.
 ```json
-{ "type": "bash", "command": "gemini --model gemini-2.5-flash --yolo -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
+{ "type": "bash", "command": "gemini --model gemini-2.5-flash --approval-mode plan --skip-trust -p \"$(printf '# System Prompt\\n\\n'; cat {system_file}; printf '\\n\\n# User Prompt\\n\\n'; cat {user_file})\" < /dev/null > {output_file}", "normalizer": "default" }
 ```
 
 **cline** — ⚠️ no hard read-only sandbox (see Security); prefer claude/codex.
@@ -316,18 +317,26 @@ claude verification extended it to `plan_reviewer`, via the standalone
 `driver review-plan` entry point rather than `run-stage` directly (`review-plan`
 tail-calls the same `run-stage` machinery — see its docstring in `driver.py`).
 
-> ⚠️ **`gemini` is NOT in the table below — it is unverified.** The templates
-> above were added (2026-07-30) for the CI e2e harness (`e2e_llm.py` with
-> `DP_E2E_LLM_CLI=gemini`, see AGENTS.md "CI/CD"), and only these parts have
-> actually been exercised, with a fake `gemini` on `PATH`: the shell quoting
-> (the `$(printf …)` substitution reaches the CLI as **one** argument, confirmed
-> by argument count) and the assembled prompt's content (correct `# System
-> Prompt` / `# User Prompt` headers). What is **not** confirmed: that the real
-> CLI accepts `--model` / `--yolo` / `-p` as written, that its non-interactive
-> stdout is clean enough for the `> {output_file}` json-role strategy, and what
-> its runner log looks like. Do not treat these as known-good the way the rows
-> below are; the first green `e2e-llm` workflow run is what promotes them, and
-> this note must be replaced with a real row at that point.
+> ⚠️ **`gemini` is NOT in the table below — it is still unverified**, but less so
+> than when the templates were added (2026-07-30). What is now **confirmed**
+> against the real CLI (`@google/gemini-cli@0.53.0`, 2026-07-31):
+> - every flag the templates use exists and is accepted — `-m/--model`,
+>   `-p/--prompt`, `--skip-trust`, and `--approval-mode`
+>   (`default|auto_edit|yolo|plan`), read from `gemini --help`;
+> - `--skip-trust` is **required** headlessly. The first real `e2e-llm` workflow
+>   run (2026-07-31) failed at the implementor with `exit 55: … is not running in
+>   a trusted directory`, which is also proof the CLI parsed the rest of the
+>   command before refusing;
+> - the shell quoting and prompt assembly, via a fake `gemini` on `PATH`
+>   (`test_runner_templates.py`): the `$(printf …)` substitution arrives as
+>   **one** argument, under correct `# System Prompt` / `# User Prompt` headers.
+>
+> What is **still not** confirmed: that a full stage actually completes; that the
+> non-interactive stdout is clean enough for the `> {output_file}` json-role
+> strategy; that `--approval-mode plan` behaves as the read-only mode the CLI
+> documents it to be; and what the runner log looks like. Do not treat these as
+> known-good the way the rows below are — the first green `e2e-llm` run is what
+> promotes them, and this note must be replaced with a real row at that point.
 
 | Date | CLI | Version | What was run | Result | Log |
 |---|---|---|---|---|---|

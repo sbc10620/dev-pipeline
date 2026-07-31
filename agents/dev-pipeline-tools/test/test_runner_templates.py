@@ -20,14 +20,21 @@ Run:
     python3 -m unittest discover -s agents/dev-pipeline-tools/test -v
 """
 
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 
 import e2e_llm
+from test_repo_consistency import SOURCE_TOOLS
+
+RUNNERS_MD = SOURCE_TOOLS / "RUNNERS.md"
+# ```json fenced blocks in RUNNERS.md, each one a single runner object.
+FENCED_JSON = re.compile(r"^```json\n(\{.*?\})\n```$", re.M | re.S)
 
 requires_sh = unittest.skipUnless(shutil.which("sh"), "sh not on PATH")
 
@@ -83,8 +90,22 @@ class GeminiTemplateTestCase(unittest.TestCase):
     def test_prompt_reaches_the_cli_as_a_single_argument(self):
         for role in ("implementor", "test_implementor", "tester", "reviewer"):
             with self.subTest(role=role):
-                # --model test-model --yolo -p <prompt>  ==  5 arguments.
-                self.assertIn("ARGC=5", self.outputs(role))
+                # --model M --approval-mode X --skip-trust -p <prompt> == 7 args.
+                self.assertIn("ARGC=7", self.outputs(role))
+
+    def test_headless_trust_and_approval_flags_are_present(self):
+        """Without --skip-trust the CLI refuses to run in a directory nobody has
+        interactively trusted (exit 55) — the failure mode that took the first
+        real CI run down. The reviewer must use the CLI's read-only `plan` mode,
+        never `yolo`."""
+        runners = e2e_llm.gemini_runners("m")
+        for role in ("implementor", "test_implementor", "tester", "reviewer"):
+            with self.subTest(role=role):
+                self.assertIn("--skip-trust", runners[role][0]["command"])
+        self.assertIn("--approval-mode plan", runners["reviewer"][0]["command"])
+        for role in ("implementor", "test_implementor", "tester"):
+            with self.subTest(role=role):
+                self.assertIn("--approval-mode yolo", runners[role][0]["command"])
 
     def test_prompt_carries_both_files_under_their_headers(self):
         out = self.outputs("implementor")
@@ -136,6 +157,32 @@ class ClaudeTemplateTestCase(unittest.TestCase):
                 tools = built[role][0]["command"].split("--allowedTools", 1)[1]
                 for forbidden in ("Write", "Edit"):
                     self.assertNotIn(forbidden, tools)
+
+
+class CatalogAgreementTestCase(unittest.TestCase):
+    """RUNNERS.md is what a human copy-pastes; e2e_llm.py is what CI actually
+    runs. They carried the same gemini commands only by hand until a real CI run
+    forced a flag change and both had to be edited separately — pin them."""
+
+    def catalog_commands(self):
+        blocks = FENCED_JSON.findall(RUNNERS_MD.read_text())
+        self.assertTrue(blocks, "no ```json runner blocks found in RUNNERS.md")
+        return [json.loads(b)["command"] for b in blocks]
+
+    def test_every_harness_gemini_command_appears_in_the_catalog(self):
+        catalog = self.catalog_commands()
+        for role, runners in e2e_llm.gemini_runners("gemini-2.5-flash").items():
+            with self.subTest(role=role):
+                self.assertIn(runners[0]["command"], catalog)
+
+    def test_catalog_gemini_commands_carry_the_headless_flags(self):
+        """Anything added to the catalog later must not silently drop the flag
+        that took the first real CI run down."""
+        for command in self.catalog_commands():
+            if command.startswith("gemini "):
+                with self.subTest(command=command[:60]):
+                    self.assertIn("--skip-trust", command)
+                    self.assertIn("--approval-mode", command)
 
 
 if __name__ == "__main__":

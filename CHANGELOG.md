@@ -179,6 +179,36 @@ default; and bumped the workflow's CLI pin from `0.30.0` (February) to `0.53.0`,
 this workflow is what promotes the unverified templates and a green run against a
 five-month-old CLI would certify flags nobody is using.
 
+**Fixed — the first real `e2e-llm` run, and what it exposed.** The run failed at
+the implementor with `exit 55: … is not running in a trusted directory`: gemini
+refuses to run in any directory nobody has interactively marked trusted, so every
+template needed `--skip-trust` — the same class of trap as codex's
+`--skip-git-repo-check`, which this file has documented for a year. Everything
+around it worked exactly as designed: the secret gate passed, the CLI installed,
+the driver captured the runner's exit code and stderr verbatim, the log uploaded
+as an artifact, and the job went red and notified. That is the whole workflow
+validated by its own first failure.
+
+Reading `gemini --help` to fix it also showed that this file's **security note was
+wrong**. It claimed gemini's `--yolo` is all-or-nothing like cline's
+`--auto-approve` and that a gemini tester/reviewer therefore has no hard sandbox —
+written from the one flag the templates happened to use, without checking. The CLI
+actually has `--approval-mode default|auto_edit|yolo|**plan**`, where `plan` is its
+own read-only mode, putting gemini closer to codex's `-s read-only` than to cline.
+The reviewer and plan_reviewer templates now use `--approval-mode plan`; only roles
+that must write or execute use `yolo`. (The `> {output_file}` result strategy is
+unaffected — a shell redirect is not a tool call.)
+
+`RUNNERS.md`'s verification note is rewritten to say what is now actually
+established — every flag the templates use exists and is accepted by
+`@google/gemini-cli@0.53.0`, and the CLI parsed the whole command before refusing
+on trust — and what still is not: that a stage completes, that the non-interactive
+stdout is clean enough for the json roles, and that `plan` mode behaves as
+documented. `test_runner_templates.py` gained a check that `RUNNERS.md`'s gemini
+templates and `e2e_llm.py`'s are byte-identical, and that any gemini command added
+later still carries `--skip-trust`; the two files had been kept in step by hand,
+and this fix is exactly the edit that would have let them drift.
+
 ## [7.8.0] - 2026-07-31
 
 Neither the implementor nor the reviewer had any instruction about performance. Both roles
