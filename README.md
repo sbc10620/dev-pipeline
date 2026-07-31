@@ -65,7 +65,7 @@ The bootstrapped config starts **incomplete** (runners are the `unconfigured` se
 
 Config lives in `.dev-pipeline/dev-pipeline.config.json`. Normally you set it through `--update-config` (see Installation), which recommends values and writes them via `driver apply-config` (validated, atomic, re-runnable). The three tester instructions are **required** — the tester will never infer or guess commands. `runners` (shown below fully configured) starts as an `"unconfigured"` sentinel per role. You can also hand-edit this file directly.
 
-`plan_reviewer` (see Roles) is the one **opt-in** role — it's absent from the example below and from a freshly bootstrapped config, and never affects `config_complete`. Its runner is offered — and easy to decline — in the `--update-config` batch, and otherwise configured the first time you run `--plan-review`, scoped to just its own keys; its `focus` is re-drafted for the plan under review (with your approval) on every invocation.
+`plan_reviewer` (see Roles) is the one **opt-in** role — it's absent from the example below and from a freshly bootstrapped config, and never affects `config_complete`. Its runner is offered — and easy to decline — in the `--update-config` batch, and otherwise configured the first time you run `--plan-review`, scoped to just that key; its `focus` is drafted for the plan under review (with your approval) on every invocation and passed as a per-call argument, so it never becomes stale config.
 
 ```json
 {
@@ -119,7 +119,7 @@ For a bash runner the driver runs and validates; for a subagent/main-session run
 
 > **Security:** `subagent`/`main-session` runners have **no hard tool sandbox** (LLM-free = no host agent files); their only containment is the role prose. For a read-only role (reviewer/tester) on untrusted code, prefer a **bash** runner with a scoped `--allowedTools` (claude) or `-s read-only` (codex) — both CLI-enforced sandboxes. `cline` as a bash runner is the exception: `--auto-approve` is all-or-nothing with no per-tool restriction, so a cline tester/reviewer has the **same no-hard-sandbox caveat as `subagent`/`main-session`** — prefer claude/codex there and reserve cline mainly for implementor/test_implementor (see `RUNNERS.md`). Prefer `subagent`/`bash` (claude/codex) for the reviewer so it isn't the same session that wrote the code (esp. if the implementor is `main-session`); a `main-session` reviewer is a best-effort, self-review-prone gate — acceptable only when the host can run neither a bash runner nor a subagent, and then only after compacting and warning the user. `subagent`/`main-session` are host-coupled (need a host session); `bash` is the portable default.
 
-> **Security:** a bash runner (e.g. `claude -p` / `codex exec` / `cline`) runs headless with only its scoped `--allowedTools` (or CLI-equivalent — see the sandbox note above); `plan.md`/the contract/code are untrusted input, and for handoff modes the driver prepends a persona-switch preamble to keep the role focused. `config.json` is local, user-owned state — written **only** by the human-approved `--update-config` flow (`driver apply-config`, which validates before writing); the plan carries no config. Run dev-pipeline in a sandboxed/throwaway environment and keep each role's `--allowedTools` minimal (read-only roles use a stdout-redirect command with no `Write`). An old config with a removed runner (e.g. `spec_author`) is rejected with a hint — run `driver migrate-config --config <path>` to reset runners to `unconfigured`, then `--update-config`.
+> **Security:** a bash runner (e.g. `claude -p` / `codex exec` / `cline`) runs headless with only its scoped `--allowedTools` (or CLI-equivalent — see the sandbox note above); `plan.md`/the contract/code are untrusted input, and for handoff modes the driver prepends a persona-switch preamble to keep the role focused. `config.json` is local, user-owned state — written **only** by the human-approved `--update-config` flow, plus `--plan-review`'s one-time `runners.plan_reviewer` setup (both via `driver apply-config`, which validates before writing); the plan carries no config, and the plan reviewer's per-plan `focus` is passed as a call argument rather than stored. Run dev-pipeline in a sandboxed/throwaway environment and keep each role's `--allowedTools` minimal (read-only roles use a stdout-redirect command with no `Write`). An old config with a removed runner (e.g. `spec_author`) is rejected with a hint — run `driver migrate-config --config <path>` to reset runners to `unconfigured`, then `--update-config`.
 
 ### Config fields
 
@@ -137,7 +137,7 @@ For a bash runner the driver runs and validates; for a subagent/main-session run
 | `llm.test_implementor.framework_instruction` | TDD | Test framework + where/how tests are written |
 | `llm.test_implementor.test_paths` | TDD | Globs matching test files only — the role boundary (e.g. `["tests/**"]`) |
 | `llm.reviewer.scope` | No | Review scope for a codex reviewer runner (if configured): `working-tree` (default), `branch`, `auto` |
-| `llm.plan_reviewer.focus` | Opt-in | What the standalone `--plan-review` role emphasizes. Absent from a fresh config, never required for `config_complete` — re-drafted for the plan under review, with your approval, on **every** `--plan-review` (7.8.0); the runner beside it is set once |
+| `llm.plan_reviewer.focus` | Optional | Fallback default for what the standalone `--plan-review` role emphasizes. Normally unset (7.8.0): the focus is drafted per plan and passed as `review-plan --focus-file`, never stored — this key only supplies a default when no flag is given |
 
 ---
 
@@ -154,7 +154,7 @@ From a host with the skill installed (Claude Code, Cline, …), with your projec
 /dev-pipeline --help
 ```
 
-`--plan-review` is **not** a pipeline stage — it never creates a run, never touches `plan.md`, and never chains into planning/config-gate/init. It's an on-demand second opinion on a spec you're about to commit to, backed by the opt-in `plan_reviewer` role (see Roles below) — its runner configured once (offered in the `--update-config` batch, or on first use if you declined), and its `focus` re-drafted for the plan under review (your approval, then a scoped config write) on every invocation.
+`--plan-review` is **not** a pipeline stage — it never creates a run, never touches `plan.md`, and never chains into planning/config-gate/init. It's an on-demand second opinion on a spec you're about to commit to, backed by the opt-in `plan_reviewer` role (see Roles below) — its runner configured once (offered in the `--update-config` batch, or on first use if you declined), and its `focus` drafted fresh for the plan under review (your approval, then passed straight to the driver, never stored) on every invocation.
 
 A plan the planner writes for you (`--request`) is saved to
 `.dev-pipeline/plans/<YYYYMMDD>-<slug>.md` (gitignored, local-only, one per request —

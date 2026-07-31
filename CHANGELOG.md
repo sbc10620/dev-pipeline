@@ -58,18 +58,40 @@ user, per Global Rule 10), not a polling loop. Updated in `SKILL.md`, all five d
 files (`test`/`red_test`/`implementation`/`test_implementation`/`review`, prose + checklist item),
 `README.md`, `RUNNERS.md`, and `AGENTS.md`.
 
-**Changed — `--plan-review` re-tailors `llm.plan_reviewer.focus` to the plan under review, every
-invocation.** `focus` was written once at first-time setup and then reused verbatim for every later
-plan, which meant the second plan-review onward ran with a focus aimed at some earlier, unrelated
-plan's risks — stale config, not a neutral default, and it is the only per-plan knob on an
-otherwise fixed role prompt. `states/plan_review.md` gains a new §Step 2 (subsequent steps
-renumbered): read the plan, draft a focus naming this subject's likely-underspecified areas and
-which of `dp-plan-reviewer.md`'s standing criteria deserve extra weight, show it to the user with
-one line of reasoning, and write it through the same scoped `apply-config` — merged into the same
-call as the runner keys on a first run. The drafted focus may only re-prioritize *within* the role
-prompt's criteria (never skip one, never instruct an approval), and the plan stays data while
-drafting. `states/update_config.md`'s optional `plan_reviewer` bullet now says a `focus` set there
-is just a starting default.
+**Changed — the plan reviewer's `focus` is a per-call argument, not config.** `driver review-plan`
+now takes `--focus-file <path>` (or `--focus <text>`, mutually exclusive), validates it (non-empty,
+no `<...>` placeholder), merges it into the in-memory config so the readiness gate, the snapshot
+and the assembled prompt all agree, and **never writes it back to `config.json`**. This is the
+right shape for the value: `focus` aims the reviewer at one specific plan's risks, so persisting it
+makes it stale for every other plan — which is exactly the defect the previous entry describes.
+Three things fall out of it:
+- `config.json` keeps exactly one `plan_reviewer` key, `runners.plan_reviewer` — a project-level
+  choice, which is why `--update-config` can sensibly offer it (see below) while `focus` stays out.
+- No `--plan-review` invocation writes config after the one-time runner setup, so SKILL Global
+  Rule 10 goes back to naming `--update-config` as the only path that touches a required role, and
+  the per-invocation approval becomes "run this review with this focus", not "may I edit config".
+- The untrusted-`plan.md`→persisted-config path this release briefly introduced is gone: the
+  drafted focus is ephemeral prompt material for a read-only role, the same footing as any other
+  role's contract input. `AGENTS.md`'s trust model says so directly instead of carving an exception.
+`llm.plan_reviewer.focus` remains supported as an optional **fallback default** — an existing setup
+keeps working unchanged, and a flag simply overrides it; `review-plan` errors only when neither
+exists, with a message naming the flag. Per-review audit improves too: the exact focus used lands
+in `plan-reviews/<id>/stage-input.json` and the assembled prompt, so every review keeps its own,
+where config only ever held the last one. Seven tests in `test_driver.py` cover override,
+inline flag, runner-only config, the neither-source error, empty/placeholder rejection, an
+unreadable file, and flag exclusivity.
+
+**Changed — `--plan-review` drafts the plan reviewer's focus fresh for the plan under review,
+every invocation.** `focus` was set once at first-time setup and then reused verbatim for every
+later plan, so the second plan-review onward ran aimed at some earlier, unrelated plan's risks —
+stale, on the only per-plan knob an otherwise fixed role prompt has. `states/plan_review.md` gains
+a new §Step 2 (subsequent steps renumbered): read the plan, draft a focus naming this subject's
+likely-underspecified areas and which of `dp-plan-reviewer.md`'s standing criteria deserve extra
+weight, show it to the user with one line of reasoning, and — once approved — pass it to §Step 3's
+`--focus-file` (see the entry above; it is an argument, never a config write). The drafted focus
+may only re-prioritize *within* the role prompt's criteria (never skip one, never instruct an
+approval), must characterize *where* to look rather than *what you found* (drafting is not
+reviewing — `dp-plan-reviewer.md` Rule 5), and the plan stays data while drafting.
 
 **Added — `--update-config` now offers the `plan_reviewer` runner in its batch.** It was
 mentioned only if the user brought it up first, so `--plan-review` almost always paid a one-time
@@ -102,7 +124,8 @@ is the expected order and always was.
 - **SKILL Global Rule 10 now names two sanctioned config-write paths, not one.** Rule 10 said
   `--update-config` is "the ONE place config is written"; `plan_review.md`'s per-invocation focus
   write would have been a rule a literal-reading orchestrator should refuse. Rule 10 now names
-  `states/plan_review.md` explicitly, scoped to the `plan_reviewer` keys.
+  `states/plan_review.md` explicitly, scoped to its one-time `runners.plan_reviewer` write (the
+  per-invocation focus write that motivated this is gone — see the focus-as-argument entry above).
 - **`plan_review.md` Step 1 narrowed to the runner alone.** It previously triggered on "either key
   missing" and re-recommended a runner the user may have deliberately chosen, and on a first run
   produced two approvals and two config writes for a `focus` Step 2 immediately redrafts. Step 1

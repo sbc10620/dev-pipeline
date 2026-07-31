@@ -17,6 +17,7 @@ Usage:
   python3 driver.py run-stage        --run <run_dir> --role <role> [--stage-input <file>]
   python3 driver.py finalize-stage   --run <run_dir> --role <role> [--stage-input <file>]
   python3 driver.py review-plan      --plan <path> --config <path> [--project <dir>]
+                                     [--focus <text> | --focus-file <path>]
   python3 driver.py migrate-config   --config <path> [--out <path>]
   python3 driver.py --version
   python3 driver.py --help
@@ -598,7 +599,10 @@ def plan_reviewer_config_errors(cfg: dict) -> list[str]:
     errors = _plan_reviewer_shape_errors(cfg)
     llm_pr = cfg.get("llm", {}).get("plan_reviewer")
     if not (isinstance(llm_pr, dict) and llm_pr.get("focus")):
-        errors.append("llm.plan_reviewer.focus: must be a non-empty string")
+        errors.append("llm.plan_reviewer.focus: must be a non-empty string — pass the focus "
+                      "drafted for this plan with `--focus-file <path>` (or `--focus <text>`), "
+                      "which is how states/plan_review.md §Step 2 supplies it, or set a fallback "
+                      "default in the config.")
     return errors
 
 
@@ -3091,6 +3095,41 @@ def cmd_review_plan(args) -> None:
         die(f"Config file not found: {config_path}")
     cfg = load_json(config_path)
 
+    # 7.8.0: `focus` is a PER-PLAN value, not project config — it aims the reviewer
+    # at the risks of the specific plan under review, so a value persisted in
+    # config.json is stale for every plan but the one it was written for.
+    # --focus/--focus-file supply it for THIS invocation only: merged into the
+    # in-memory config (so the readiness gate, the snapshot, and the assembled
+    # prompt all see one consistent value) and preserved with this review's own
+    # artifacts, never written back to config.json. A config-side
+    # llm.plan_reviewer.focus still works as a fallback default (an older setup, or
+    # a project that wants one) and is simply overridden when a flag is given.
+    focus = getattr(args, "focus", None)
+    if getattr(args, "focus_file", None):
+        ff = pathlib.Path(args.focus_file)
+        try:
+            focus = ff.read_text(encoding="utf-8")
+        except OSError as e:
+            die(f"--focus-file {ff} could not be read: {e}")
+    if focus is not None:
+        flag = "--focus-file" if getattr(args, "focus_file", None) else "--focus"
+        focus = focus.strip()
+        if not focus:
+            die(f"{flag}: the focus is empty. Pass the focus drafted for this plan "
+                "(states/plan_review.md §Step 2), or omit the flag to use "
+                "llm.plan_reviewer.focus from the config.")
+        if _is_placeholder(focus):
+            die(f"{flag}: still contains a placeholder value — pass the real drafted focus.")
+        # A malformed (non-dict) llm/llm.plan_reviewer section is left untouched:
+        # the readiness gate below reports it cleanly instead of crashing here.
+        llm = cfg.get("llm")
+        if llm is None:
+            llm = cfg["llm"] = {}
+        if isinstance(llm, dict):
+            existing = llm.get("plan_reviewer")
+            llm["plan_reviewer"] = ({**existing, "focus": focus} if isinstance(existing, dict)
+                                    else {"focus": focus})
+
     errors = plan_reviewer_config_errors(cfg)
     if errors:
         sys.stderr.write("[dev-pipeline] plan_reviewer is not ready:\n")
@@ -3370,6 +3409,13 @@ def main() -> None:
     p_rp.add_argument("--plan", required=True)
     p_rp.add_argument("--config", required=True)
     p_rp.add_argument("--project")
+    g_rp = p_rp.add_mutually_exclusive_group()
+    g_rp.add_argument("--focus",
+                      help="focus for THIS review only (overrides any config-side "
+                           "llm.plan_reviewer.focus); never written back to config.json")
+    g_rp.add_argument("--focus-file",
+                      help="path to a file holding this review's focus (alternative to "
+                           "--focus, preferred for multi-line text)")
 
     p_mc = sub.add_parser("migrate-config")
     p_mc.add_argument("--config", required=True)

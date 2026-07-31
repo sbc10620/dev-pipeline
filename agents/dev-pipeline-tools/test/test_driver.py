@@ -4058,6 +4058,102 @@ class TestPlanReview(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("Plan file not found", r.stderr)
 
+    # --- per-invocation focus (7.8.0) -------------------------------------
+    # `focus` aims the reviewer at ONE plan's risks, so it is supplied per call
+    # and never written back to config.json (states/plan_review.md §Step 2).
+
+    def _focus_review_dir(self):
+        reviews = list((self.proj / ".dev-pipeline" / "plan-reviews").iterdir())
+        self.assertEqual(len(reviews), 1)
+        return reviews[0]
+
+    def test_review_plan_focus_file_overrides_config_focus(self):
+        payload = json.dumps(plan_review_result())
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        focus_file = self.proj / "focus.txt"
+        focus_file.write_text("Ordering and concurrency; weigh untestable ACs heaviest.\n",
+                              encoding="utf-8")
+        before = self.config_path.read_text(encoding="utf-8")
+
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(focus_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # The assembled prompt carries the per-call focus, not the config's.
+        review_dir = self._focus_review_dir()
+        user_text = (review_dir / "plan_reviewer-user.txt").read_text(encoding="utf-8")
+        self.assertIn("Ordering and concurrency", user_text)
+        self.assertNotIn("Be adversarial about ambiguity", user_text)
+        # It is preserved with the review's own artifacts (audit), ...
+        stage_input = json.loads((review_dir / "stage-input.json").read_text(encoding="utf-8"))
+        self.assertEqual(stage_input["inputs"]["plan_reviewer_config"]["focus"],
+                         "Ordering and concurrency; weigh untestable ACs heaviest.")
+        # ... and config.json itself is left byte-for-byte untouched.
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), before)
+
+    def test_review_plan_focus_inline_flag_works(self):
+        payload = json.dumps(plan_review_result())
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "Migration and rollback safety.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        user_text = (self._focus_review_dir() / "plan_reviewer-user.txt").read_text(encoding="utf-8")
+        self.assertIn("Migration and rollback safety.", user_text)
+
+    def test_review_plan_focus_flag_works_without_any_config_focus(self):
+        # The point of the flag: a config carrying only a plan_reviewer RUNNER
+        # (what states/update_config.md now recommends) is enough to review.
+        cfg = valid_config()
+        payload = shlex.quote(json.dumps(plan_review_result()))
+        cfg["runners"]["plan_reviewer"] = [{"type": "bash",
+                                            "command": f"echo {payload} > " + "{output_file}",
+                                            "normalizer": "default"}]
+        self._write_config(cfg)  # no llm.plan_reviewer at all
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "Interface gaps and error modes.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        user_text = (self._focus_review_dir() / "plan_reviewer-user.txt").read_text(encoding="utf-8")
+        self.assertIn("Interface gaps and error modes.", user_text)
+
+    def test_review_plan_without_focus_flag_or_config_focus_dies_with_flag_hint(self):
+        cfg = valid_config()
+        cfg["runners"]["plan_reviewer"] = [{"type": "bash", "command": "echo x > {output_file}"}]
+        self._write_config(cfg)  # runner only, no focus anywhere
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("llm.plan_reviewer.focus", r.stderr)
+        self.assertIn("--focus-file", r.stderr)
+
+    def test_review_plan_rejects_empty_and_placeholder_focus(self):
+        self._configured("echo x > {output_file}")
+        blank = self.proj / "blank.txt"
+        blank.write_text("   \n\t\n", encoding="utf-8")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(blank))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--focus-file", r.stderr)
+        self.assertIn("empty", r.stderr)
+
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "<REQUIRED: fill this in>")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("placeholder", r.stderr)
+
+    def test_review_plan_focus_file_unreadable_dies(self):
+        self._configured("echo x > {output_file}")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(self.proj / "nope.txt"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--focus-file", r.stderr)
+
+    def test_review_plan_focus_flags_are_mutually_exclusive(self):
+        self._configured("echo x > {output_file}")
+        ff = self.proj / "focus.txt"
+        ff.write_text("x", encoding="utf-8")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "y", "--focus-file", str(ff))
+        self.assertNotEqual(r.returncode, 0)
+
     def test_review_plan_subagent_handoff(self):
         cfg = valid_config()
         cfg["runners"]["plan_reviewer"] = [{"type": "subagent"}]
