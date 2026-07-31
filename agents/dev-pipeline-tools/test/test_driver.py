@@ -4140,11 +4140,117 @@ class TestPlanReview(unittest.TestCase):
         self.assertIn("placeholder", r.stderr)
 
     def test_review_plan_focus_file_unreadable_dies(self):
+        # Assert the driver's own message, not merely a non-zero exit: a bare
+        # "--focus-file appears in stderr" would also pass if the flag did not
+        # exist at all (argparse's "unrecognized arguments").
+        self._configured("echo x > {output_file}")
+        for bad in (self.proj / "nope.txt",          # missing
+                    self.proj):                       # a directory
+            r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                           "--focus-file", str(bad))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("could not be read", r.stderr)
+
+    def test_review_plan_focus_file_non_utf8_dies_cleanly(self):
+        # UnicodeDecodeError is a ValueError, not an OSError — without both in the
+        # except clause this escapes as a raw traceback with no [dev-pipeline] line.
+        self._configured("echo x > {output_file}")
+        bad = self.proj / "utf16.txt"
+        bad.write_bytes("Ordering and concurrency.".encode("utf-16"))
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(bad))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not be read", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_review_plan_focus_file_bom_does_not_defeat_placeholder_check(self):
+        # str.strip() does not remove U+FEFF, so a BOM would make
+        # "<REQUIRED...>".startswith("<") false and let a placeholder through.
+        self._configured("echo x > {output_file}")
+        bom = self.proj / "bom.txt"
+        bom.write_bytes(b"\xef\xbb\xbf<REQUIRED: fill this in>")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(bom))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("placeholder", r.stderr)
+
+    def test_review_plan_bom_is_stripped_from_a_valid_focus(self):
+        payload = json.dumps(plan_review_result())
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        bom = self.proj / "bom-ok.txt"
+        bom.write_bytes(b"\xef\xbb\xbfOrdering and concurrency.")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(bom))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stage_input = json.loads((self._focus_review_dir() / "stage-input.json").read_text(encoding="utf-8"))
+        self.assertEqual(stage_input["inputs"]["plan_reviewer_config"]["focus"],
+                         "Ordering and concurrency.")
+
+    def test_review_plan_invalid_flag_does_not_silently_fall_back_to_config_focus(self):
+        # A rejected flag must fail the call, never quietly review with the
+        # config's (stale, wrong-plan) focus instead.
         self._configured("echo x > {output_file}")
         r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
-                       "--focus-file", str(self.proj / "nope.txt"))
+                       "--focus", "   ")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--focus-file", r.stderr)
+        self.assertIn("empty", r.stderr)
+        self.assertFalse((self.proj / ".dev-pipeline" / "plan-reviews").exists())
+
+    def test_review_plan_records_focus_provenance_and_effective_snapshot(self):
+        payload = json.dumps(plan_review_result())
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        ff = self.proj / "focus.txt"
+        ff.write_text("Ordering and concurrency.", encoding="utf-8")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus-file", str(ff))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        review_dir = self._focus_review_dir()
+
+        # config.snapshot.json is the EFFECTIVE config for this call ...
+        snap = json.loads((review_dir / "config.snapshot.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap["llm"]["plan_reviewer"]["focus"], "Ordering and concurrency.")
+        # ... so provenance has to say the focus came from the flag, not the config.
+        stage_input = json.loads((review_dir / "stage-input.json").read_text(encoding="utf-8"))
+        self.assertEqual(stage_input["focus_source"], f"--focus-file:{ff}")
+        # Provenance is a top-level key, never an `inputs` entry — it must not
+        # reach the assembled prompt.
+        self.assertNotIn("focus_source", stage_input["inputs"])
+        self.assertNotIn("focus_source", (review_dir / "plan_reviewer-user.txt").read_text(encoding="utf-8"))
+
+    def test_review_plan_records_config_focus_provenance(self):
+        payload = json.dumps(plan_review_result())
+        self._configured("echo " + shlex.quote(payload) + " > {output_file}")
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stage_input = json.loads((self._focus_review_dir() / "stage-input.json").read_text(encoding="utf-8"))
+        self.assertEqual(stage_input["focus_source"], "config")
+
+    def test_review_plan_dies_cleanly_on_non_dict_llm_section(self):
+        # A hand-edited `"llm": [...]` must produce a driver error, not an
+        # AttributeError traceback out of `cfg.get("llm", {}).get(...)`.
+        cfg = valid_config()
+        cfg["runners"]["plan_reviewer"] = [{"type": "bash", "command": "echo x > {output_file}"}]
+        cfg["llm"] = ["oops"]
+        self._write_config(cfg)
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "Ordering.")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("llm: must be an object", r.stderr)
+
+    def test_review_plan_focus_flag_does_not_mask_malformed_llm_plan_reviewer(self):
+        # Regression: merging the flag's focus must NOT overwrite a malformed
+        # llm.plan_reviewer (e.g. the focus written directly as a string) — the
+        # typo would then be invisible forever, since Step 2 passes a flag every run.
+        cfg = valid_config()
+        cfg["runners"]["plan_reviewer"] = [{"type": "bash", "command": "echo x > {output_file}"}]
+        cfg["llm"]["plan_reviewer"] = "a focus written in the wrong shape"
+        self._write_config(cfg)
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "Ordering.")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("llm.plan_reviewer", r.stderr)
+        self.assertFalse((self.proj / ".dev-pipeline" / "plan-reviews").exists())
 
     def test_review_plan_focus_flags_are_mutually_exclusive(self):
         self._configured("echo x > {output_file}")
@@ -4153,6 +4259,7 @@ class TestPlanReview(unittest.TestCase):
         r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
                        "--focus", "y", "--focus-file", str(ff))
         self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not allowed with", r.stderr)  # argparse's own exclusivity message
 
     def test_review_plan_subagent_handoff(self):
         cfg = valid_config()
@@ -4174,6 +4281,34 @@ class TestPlanReview(unittest.TestCase):
                          "--stage-input", "stage-input.json")
         self.assertEqual(fr.returncode, 0, fr.stderr)
         self.assertTrue(fr.json["ok"])
+
+    def test_review_plan_subagent_handoff_carries_flag_focus_through_finalize(self):
+        # The one path that re-reads the review dir AFTER cmd_review_plan returns:
+        # a flag-supplied focus has to be baked into the assembled prompt before the
+        # handoff is emitted, and finalize-stage must still validate against it.
+        cfg = valid_config()
+        cfg["runners"]["plan_reviewer"] = [{"type": "subagent"}]
+        cfg["llm"]["plan_reviewer"] = {"focus": "Stale focus from an earlier plan."}
+        self._write_config(cfg)
+        before = self.config_path.read_text(encoding="utf-8")
+
+        r = run_driver("review-plan", "--plan", str(self.plan), "--config", str(self.config_path),
+                       "--focus", "Migration and rollback safety.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.json["mode"], "subagent")
+        review_dir = pathlib.Path(r.json["system_file"]).parent
+        user_text = (review_dir / "plan_reviewer-user.txt").read_text(encoding="utf-8")
+        self.assertIn("Migration and rollback safety.", user_text)
+        self.assertNotIn("Stale focus from an earlier plan.", user_text)
+
+        pathlib.Path(r.json["output_file"]).write_text(
+            json.dumps(plan_review_result(verdict="approve")), encoding="utf-8")
+        fr = run_driver("finalize-stage", "--run", str(review_dir), "--role", "plan_reviewer",
+                         "--stage-input", "stage-input.json")
+        self.assertEqual(fr.returncode, 0, fr.stderr)
+        self.assertTrue(fr.json["ok"])
+        # The handoff round-trip must not have written the focus back either.
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), before)
 
     def test_review_plan_main_session_handoff(self):
         # main-session is the third supported execution mode (alongside bash

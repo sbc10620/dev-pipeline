@@ -529,16 +529,32 @@ def _plan_reviewer_schema_errors(cfg: dict) -> list[str]:
     cleanly here instead of raising in `_plan_reviewer_shape_errors`'s own
     `.get()` calls."""
     schema = load_json(SCHEMA_DIR / "config.schema.json")
-    errors = []
-    if "runners" in cfg:
+    # The SECTION itself may be malformed too (a hand-edited `"llm": ["oops"]`),
+    # which the `.get()` calls below would raise on — report it as a driver error
+    # rather than letting an AttributeError traceback escape.
+    errors = _malformed_section_errors(cfg)
+    if isinstance(cfg.get("runners"), dict):
         errors += _validate(cfg["runners"].get("plan_reviewer"),
                              schema["properties"]["runners"]["properties"]["plan_reviewer"],
                              "runners.plan_reviewer", schema)
-    if "llm" in cfg:
+    if isinstance(cfg.get("llm"), dict):
         errors += _validate(cfg["llm"].get("plan_reviewer"),
                              schema["properties"]["llm"]["properties"]["plan_reviewer"],
                              "llm.plan_reviewer", schema)
     return errors
+
+
+def _malformed_section_errors(cfg: dict) -> list[str]:
+    """Report a present-but-non-dict `llm`/`runners` SECTION. Every plan_reviewer
+    helper reaches its role key through one of these two, so a hand-edited config
+    (the README invites hand-editing) that makes either a list or a string must
+    fail with a driver error, not an AttributeError traceback out of a bare
+    `cfg.get(section, {}).get(role)`."""
+    return [f"{name}: must be an object mapping each role to its "
+            f"{'runner array' if name == 'runners' else 'instructions'}, got "
+            f"{type(cfg[name]).__name__}."
+            for name in ("runners", "llm")
+            if name in cfg and cfg[name] is not None and not isinstance(cfg[name], dict)]
 
 
 def _plan_reviewer_shape_errors(cfg: dict) -> list[str]:
@@ -558,8 +574,9 @@ def _plan_reviewer_shape_errors(cfg: dict) -> list[str]:
     malformed value (e.g. `llm.plan_reviewer` given as a bare string) cannot
     crash this function; `_plan_reviewer_schema_errors` reports it instead.
     """
-    errors = []
-    runners = cfg.get("runners", {}).get("plan_reviewer")
+    errors = _malformed_section_errors(cfg)
+    runners_section = cfg.get("runners")
+    runners = runners_section.get("plan_reviewer") if isinstance(runners_section, dict) else None
     if runners is not None:
         if not isinstance(runners, list) or any(
                 isinstance(r, dict) and r.get("type") == "unconfigured" for r in runners):
@@ -569,7 +586,8 @@ def _plan_reviewer_shape_errors(cfg: dict) -> list[str]:
             errors += _runner_shape_errors({"runners": {"plan_reviewer": runners}})
             errors += _unknown_placeholder_errors({"runners": {"plan_reviewer": runners}})
         errors += _plan_reviewer_schema_errors({"runners": {"plan_reviewer": runners}})
-    llm_pr = cfg.get("llm", {}).get("plan_reviewer")
+    llm_section = cfg.get("llm")
+    llm_pr = llm_section.get("plan_reviewer") if isinstance(llm_section, dict) else None
     if llm_pr is not None:
         if isinstance(llm_pr, dict):
             focus = llm_pr.get("focus")
@@ -593,11 +611,14 @@ def plan_reviewer_config_errors(cfg: dict) -> list[str]:
     exist at all — `review-plan` cannot proceed on a project that never
     configured it, which `_plan_reviewer_shape_errors` alone would silently
     accept (it treats "absent" as "nothing to check")."""
+    malformed = _malformed_section_errors(cfg)
+    if malformed:
+        return malformed
     if not cfg.get("runners", {}).get("plan_reviewer"):
         return ["runners.plan_reviewer: not configured — run `/dev-pipeline --update-config` "
                 "(or answer the one-time setup prompt `--plan-review` shows) to add a runner."]
     errors = _plan_reviewer_shape_errors(cfg)
-    llm_pr = cfg.get("llm", {}).get("plan_reviewer")
+    llm_pr = cfg.get("llm", {}).get("plan_reviewer")  # section dict-ness checked above
     if not (isinstance(llm_pr, dict) and llm_pr.get("focus")):
         errors.append("llm.plan_reviewer.focus: must be a non-empty string — pass the focus "
                       "drafted for this plan with `--focus-file <path>` (or `--focus <text>`), "
@@ -1772,7 +1793,9 @@ def cmd_resume(args) -> None:
         sf = pathlib.Path(args.summary_file)
         try:
             task_summary = sf.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
+            # Same non-UTF-8 gap as review-plan's --focus-file; keep the two siblings
+            # symmetric (UnicodeDecodeError is a ValueError, not an OSError).
             die(f"--summary-file {sf} could not be read: {e}")
 
     # Context a resuming SKILL session needs but that a landing echo does not carry:
@@ -3109,26 +3132,37 @@ def cmd_review_plan(args) -> None:
         ff = pathlib.Path(args.focus_file)
         try:
             focus = ff.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
+            # UnicodeDecodeError is a ValueError, NOT an OSError — a UTF-16/latin-1
+            # scratch file would otherwise escape as a raw traceback.
             die(f"--focus-file {ff} could not be read: {e}")
     if focus is not None:
         flag = "--focus-file" if getattr(args, "focus_file", None) else "--focus"
-        focus = focus.strip()
+        # lstrip the BOM between the two strips: str.strip() does not remove
+        # U+FEFF, so a BOM-prefixed file would defeat the placeholder check below
+        # (`"\ufeff<REQUIRED...>".startswith("<")` is False) and ride into the prompt.
+        focus = focus.strip().lstrip("\ufeff").strip()
         if not focus:
             die(f"{flag}: the focus is empty. Pass the focus drafted for this plan "
                 "(states/plan_review.md §Step 2), or omit the flag to use "
                 "llm.plan_reviewer.focus from the config.")
         if _is_placeholder(focus):
             die(f"{flag}: still contains a placeholder value — pass the real drafted focus.")
-        # A malformed (non-dict) llm/llm.plan_reviewer section is left untouched:
-        # the readiness gate below reports it cleanly instead of crashing here.
+        # Merge ONLY into a well-formed section/role value. A malformed `llm` or
+        # `llm.plan_reviewer` (e.g. the focus string written directly under
+        # `llm.plan_reviewer` instead of `{"focus": ...}`) is left exactly as it is,
+        # so the readiness gate below reports it — overwriting it here would make a
+        # real config typo permanently invisible, since Step 2 passes a flag on
+        # EVERY invocation.
         llm = cfg.get("llm")
         if llm is None:
             llm = cfg["llm"] = {}
         if isinstance(llm, dict):
             existing = llm.get("plan_reviewer")
-            llm["plan_reviewer"] = ({**existing, "focus": focus} if isinstance(existing, dict)
-                                    else {"focus": focus})
+            if existing is None or isinstance(existing, dict):
+                llm["plan_reviewer"] = {**(existing or {}), "focus": focus}
+            else:
+                focus = None  # not applied — let the gate report the malformed value
 
     errors = plan_reviewer_config_errors(cfg)
     if errors:
@@ -3152,6 +3186,9 @@ def cmd_review_plan(args) -> None:
         except FileExistsError:
             continue
 
+    # NOTE: unlike a run's snapshot (a verbatim copy of config.json), this records
+    # the EFFECTIVE config for this call — a --focus/--focus-file value is already
+    # merged in above. stage-input.json's `focus_source` says which it was.
     save_json(review_dir / "config.snapshot.json", cfg)
     # A minimal stand-in for a real run's state.json: cmd_run_stage reads it only
     # as a project_root FALLBACK (stage_input below sets project_root explicitly,
@@ -3172,6 +3209,13 @@ def cmd_review_plan(args) -> None:
             "plan_reviewer_config": cfg["llm"]["plan_reviewer"],
         },
         "output_file": str(review_dir / "plan-review-result.json"),
+        # Provenance for the audit trail: config.snapshot.json below records the
+        # EFFECTIVE config for this call, so a flag-supplied focus appears there
+        # even though config.json never carried it. This says which it was. It is a
+        # top-level key, NOT an `inputs` entry, so it can never reach the prompt.
+        "focus_source": (f"{flag}:{args.focus_file}" if getattr(args, "focus_file", None)
+                         else flag if focus is not None
+                         else "config"),
     }
     save_json(review_dir / "stage-input.json", stage_input)
 
@@ -3412,7 +3456,9 @@ def main() -> None:
     g_rp = p_rp.add_mutually_exclusive_group()
     g_rp.add_argument("--focus",
                       help="focus for THIS review only (overrides any config-side "
-                           "llm.plan_reviewer.focus); never written back to config.json")
+                           "llm.plan_reviewer.focus); never written back to config.json. "
+                           "Rejected if it looks like an unfilled placeholder, so avoid "
+                           "opening it with an angle bracket")
     g_rp.add_argument("--focus-file",
                       help="path to a file holding this review's focus (alternative to "
                            "--focus, preferred for multi-line text)")

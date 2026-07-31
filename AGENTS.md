@@ -268,8 +268,8 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 ├── plans/<YYYYMMDD>-<slug>.md  # --request-generated plans (states/planning.md); gitignored. A --plan <path>-supplied plan is NOT moved here — it stays wherever the user put it
 ├── worktrees/<run-id>/         # --worktree runs only: the isolated checkout (work_root), on branch dev-pipeline/<run-id>; removed by `driver cleanup-worktree` on a successful done-merge, preserved on failed
 ├── plan-reviews/<YYYYMMDD-HHMMSS>/  # `--plan-review` only (driver review-plan); NOT a pipeline run — no state.json state machine, never merged/cleaned up automatically
-│   ├── config.snapshot.json
-│   ├── stage-input.json        # incl. the per-call focus (--focus-file) — the audit record for THIS review
+│   ├── config.snapshot.json    # the EFFECTIVE config for this call (a --focus/--focus-file value is merged in) — NOT a verbatim config.json copy like a run's
+│   ├── stage-input.json        # incl. the per-call focus + `focus_source` (flag vs config) — the audit record for THIS review
 │   ├── plan_reviewer-{system,user}.txt / plan_reviewer-runner.log
 │   └── plan-review-result.json
 └── runs/<YYYYMMDD-HHMMSS>/

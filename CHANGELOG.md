@@ -50,13 +50,14 @@ five-minute LLM runner cost five to ten wake-ups of the host model to learn what
 result JSON would have said anyway. The default is now: run it in the foreground, wait, and tell
 the user the log path so *they* can `tail -f <iter_dir>/<role>-runner.log` — real-time visibility
 at zero orchestrator cost. Backgrounding with a deliberately sparse cadence survives as an
-explicit exception (the user asks to be kept posted, or a hang is suspected), and the facts that
+explicit exception (a host cap too low for the runner, a user asking to be kept posted, or a
+prior killed attempt — see the hardening notes below), and the facts that
 made the old advice workable are kept with it: the log truncates a moment into `run-stage`'s
 startup, a quiet log is normal for some CLI/role pairs and proves nothing either way, and an unset
 `timeout` is unbounded — for which the fix is a `timeout` in the runner config (proposed to the
-user, per Global Rule 10), not a polling loop. Updated in `SKILL.md`, all five dispatching state
-files (`test`/`red_test`/`implementation`/`test_implementation`/`review`, prose + checklist item),
-`README.md`, `RUNNERS.md`, and `AGENTS.md`.
+user, per Global Rule 10), not a polling loop. Updated in `SKILL.md`, all six dispatching state
+files (`test`/`red_test`/`implementation`/`test_implementation`/`review`, plus `plan_review`'s own
+Step 3 — prose + checklist item each), `README.md`, `RUNNERS.md`, and `AGENTS.md`.
 
 **Changed — the plan reviewer's `focus` is a per-call argument, not config.** `driver review-plan`
 now takes `--focus-file <path>` (or `--focus <text>`, mutually exclusive), validates it (non-empty,
@@ -110,6 +111,41 @@ review deliberately does not depend on it — `apply-config` accepts a `plan_rev
 against a still-`unconfigured` config (verified), so reviewing a plan **before** any config setup
 is the expected order and always was.
 
+**Hardening, from a second adversarial review — this one of the driver code above.**
+- **Two crash paths on a hand-edited config.** A present-but-non-dict `llm` (or `runners`) section
+  made every plan_reviewer helper raise `AttributeError` out of `cfg.get(section, {}).get(role)`,
+  so `review-plan` exited with a bare traceback and no `[dev-pipeline]` line for the orchestrator
+  to parse. A new `_malformed_section_errors` reports it as a driver error instead, and the
+  helpers now reach their role key only through a verified dict. The old comment claiming this was
+  already handled was itself wrong — only a malformed `llm.plan_reviewer` **value** was guarded,
+  never the section.
+- **The focus merge could mask a real config typo.** Writing the focus string directly under
+  `llm.plan_reviewer` (instead of `{"focus": ...}`) was silently overwritten by the flag's value
+  and the review ran clean — permanently invisible, since §Step 2 passes a flag on every
+  invocation. The merge now happens only into an absent or well-formed value; anything else is
+  left for the readiness gate to report.
+- **A non-UTF-8 `--focus-file` crashed.** `UnicodeDecodeError` is a `ValueError`, so `except
+  OSError` never caught it. Fixed here and in `cmd_resume`'s sibling `--summary-file`.
+- **A UTF-8 BOM defeated the placeholder check.** `str.strip()` does not remove U+FEFF, so a
+  BOM-prefixed `<REQUIRED: …>` passed validation and rode into the prompt. The BOM is now stripped
+  between two strips.
+- **Provenance for the review dir.** `plan-reviews/<id>/config.snapshot.json` records the
+  **effective** config, so a flag-supplied focus appears in a file named like a run's verbatim
+  `config.json` copy — misleading for exactly the audit 7.8.0 claims to improve. `stage-input.json`
+  now carries `focus_source` (`--focus-file:<path>` / `--focus` / `config`) as a top-level key, so
+  it can never reach the assembled prompt, and both the code comment and `AGENTS.md`'s runtime
+  layout say the snapshot is effective-not-verbatim.
+- **`states/plan_review.md` was the only dispatching state file with no foreground/host-cap/runner-log
+  guidance** — it is the sixth dispatcher, and [Step 3] had nothing covering a host-killed call.
+  Added, matching the other five.
+- **Tests:** the two weakest assertions were tightened (flag exclusivity now asserts argparse's
+  own message; the "unreadable file" test asserted only that `--focus-file` appeared in stderr,
+  which the flag's *absence* would also satisfy), and the uncovered paths above each got a test —
+  non-dict `llm`, malformed `llm.plan_reviewer` not being masked, non-UTF-8, BOM (both defeating
+  and stripping), an invalid flag not silently falling back to the config focus, `focus_source`
+  provenance for both sources, and the subagent handoff carrying a flag-supplied focus through
+  `finalize-stage`. 289 tests pass.
+
 **Hardening, from an adversarial review of the two changes above.**
 - **The host's command cap, not the driver's `timeout`, is what kills a long foreground call.**
   The foreground default is now prefaced with "raise your host's command cap first", names a
@@ -136,12 +172,8 @@ is the expected order and always was.
   look, never *what you found* (drafting a focus is not reviewing — `dp-plan-reviewer.md` Rule 5),
   and the data-not-instructions citation was corrected: it pointed at SKILL Global Rule 8
   ("never put LLM-specific commands in a state file") instead of the role prompts' Rule 8, in the
-  one place the orchestrator turns untrusted `plan.md` prose into a persisted config value.
-- **The security model documents that new path.** `AGENTS.md`'s trust-model item 2 claimed "the
-  plan.md carries no config, so there is no untrusted config to merge" — now carved out for
-  `focus`, with its backstops (per-invocation approval, focus-not-replacement, `apply-config`
-  validation) and its narrow blast radius (prose into a read-only role's own prompt, never a
-  runner command) stated plainly.
+  one place the orchestrator turns untrusted `plan.md` prose into prompt material for a
+  read-only role.
 - **Reviewer evidence bar split by finding class.** Requiring "an input size and a code path" was
   unsatisfiable for the bundle-size/startup categories the same change introduced — those now have
   their own bar (name the dependency, what it duplicates, what it costs). The Step 2 bullet was
