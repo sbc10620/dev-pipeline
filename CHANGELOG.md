@@ -81,6 +81,12 @@ overwritten. Verified against the driver that this keeps the role optional — a
 `runners.plan_reviewer` with no `llm.plan_reviewer` passes `validate-config` and is
 `config_complete`, while `review-plan` still requires the focus that Step 2 supplies.
 `plan_review.md` [Step 1] remains the fallback for a user who declines, or an existing project.
+Both files now state the ordering plainly, because the offer's timing is easy to misread as
+"configure before you can review": `--update-config` typically runs at or after the point the
+current plan exists, so it readies `--plan-review` for *later* plans, not the one in hand. Plan
+review deliberately does not depend on it — `apply-config` accepts a `plan_reviewer`-only write
+against a still-`unconfigured` config (verified), so reviewing a plan **before** any config setup
+is the expected order and always was.
 
 **Hardening, from an adversarial review of the two changes above.**
 - **The host's command cap, not the driver's `timeout`, is what kills a long foreground call.**
