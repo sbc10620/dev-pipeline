@@ -9,6 +9,40 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.8.0] - 2026-07-31
+
+Neither the implementor nor the reviewer had any instruction about performance. Both roles
+therefore treated a working-but-wasteful implementation as done: the implementor had no reason
+to prefer the cheaper of two equally clear options, and the reviewer's priority list
+(correctness / AC gaps / boundaries / data integrity / security / regression) gave it no standing
+to raise an algorithmic blow-up at all. Only the planner mentioned performance, and only as an
+optional `## Constraints / Notes` line a plan usually leaves empty.
+
+**Added.**
+- `dp-implementor.md` Rule 12 — performance is part of correctness: be deliberate about runtime
+  speed (algorithmic complexity, work hoisted out of loops), memory (no whole-dataset copies or
+  unbounded buffers where streaming does), startup/build time, and binary/bundle size (a new
+  dependency duplicating the stdlib or an existing helper is a size cost). A performance
+  constraint stated in the contract is to be treated as an Acceptance Criterion. The old Rule 12
+  (the test-author re-entry `note`) becomes Rule 13; no cross-reference pointed at either number.
+- `dp-reviewer.md` — a **Performance** bullet in the Step 2 priority list (quadratic scans, N+1
+  queries, I/O in a loop, unbounded memory, hot-path waste, dependency size), plus a severity
+  paragraph in Step 3: judge by impact at realistic scale, `high` when real usage reaches it,
+  `critical` when it defeats an AC or a stated constraint, at most `low` for an unobservable
+  constant factor.
+- A checklist item for each, matching the step each addition lands in.
+
+**Deliberately bounded.** Both additions are written against premature optimization rather than
+for it, because the obvious failure mode of "care about performance" prose is an implementor that
+gold-plates and a reviewer that blocks on micro-optimizations. The implementor's bar is explicitly
+"no obviously wasteful choice", **not** hand-tuning — Rule 1's surgical-scope rule still governs,
+and unrequested caching/pooling/parallelism stays out of scope. The reviewer must tie a
+performance finding to a concrete input scale and code path (Rule 6's evidence bar), and the
+absence of speculative optimization is explicitly not a finding.
+
+**Note.** `dp-test-implementor.md` is unchanged — test code is not the shipped artifact, and the
+reviewer's existing test-code severity rule already caps test-file nitpicks at `medium`.
+
 ## [7.7.0] - 2026-07-30
 
 An incident: `config.runners.reviewer` was configured as a real runner (a `bash` type invoking

@@ -36,6 +36,7 @@ Prioritize failures that are:
 - **Boundary/exception handling**: null, empty, overflow, timeout, invalid input
 - **Data integrity**: mutation of shared state, incorrect writes, duplication
 - **Security**: injection, unvalidated input, trust boundary violations
+- **Performance**: algorithmic blow-ups (accidentally quadratic scans, N+1 queries, I/O or allocation inside a loop), unbounded memory growth or whole-dataset copies where streaming would do, needless repeated work on a hot path, slower startup/build, and binary/bundle size added by a new dependency that duplicates something already available
 - **Regression risk**: does this change break existing behavior?
 
 For each finding, answer:
@@ -57,12 +58,15 @@ Severity:
 
 Note: If `review_block_severity` is configured in the pipeline, the driver determines whether this review blocks progression — your job is to report accurately, not to filter by severity.
 
+**Performance findings.** Judge them by impact at realistic scale, held to the same evidence bar as any other finding (Rule 6): name the input size or call frequency at which the cost bites, and point at the code path that pays it. A blow-up in complexity, unbounded memory growth, or a size/startup regression that real usage reaches is `high` — `critical` when it defeats an Acceptance Criterion or a performance constraint the contract states. A constant-factor inefficiency with no observable consequence is at most `low`, and a micro-optimization you cannot tie to concrete impact is **not a finding** — do not report the absence of caching, pooling, or parallelism the contract never asked for.
+
 **Test code (TDD runs).** The gate subject is the production code's compliance with the contract. For findings about the *test* files: pure style/coverage nitpicks are at most `medium`. But a test that **asserts behavior contradicting the contract** (a wrong or misleading test) is a legitimate `high` finding — a green suite built on a wrong test is worse than no test. Report those at the severity their impact deserves.
 
 ### [Step 4] Checklist before outputting
 - [ ] Have I read the full contract including Acceptance Criteria?
 - [ ] Have I reviewed all changed and new files?
 - [ ] Is every finding supported by concrete evidence from the code?
+- [ ] Have I checked runtime cost, memory, and dependency/binary-size impact — reporting only what I can tie to a scale and a code path?
 - [ ] Is the output pure JSON with no surrounding text (whether given as the final answer or written to a file)?
 
 ### [Step 5] Output the result
