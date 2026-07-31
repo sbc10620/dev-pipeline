@@ -175,7 +175,7 @@ own `~/.codex/config.toml`.
 ```json
 { "type": "bash", "command": "cat {user_file} | claude -p --model sonnet --append-system-prompt-file {system_file} --allowedTools Read Edit Write Bash" }
 ```
-Add `--output-format stream-json --verbose` before the final flag for a real-time log (recommended when using the background-and-check pattern in SKILL §Role Execution) — note it surfaces tool-call names, not readable reasoning (see the Log strategy table and "Why the claude json role doesn't stream reasoning" above); useful for "what is it touching right now," not much beyond that.
+Add `--output-format stream-json --verbose` before the final flag for a real-time log (useful for a user `tail -f`ing the runner log while the foreground call runs, or on the exceptional background-and-check path — see SKILL §Role Execution) — note it surfaces tool-call names, not readable reasoning (see the Log strategy table and "Why the claude json role doesn't stream reasoning" above); useful for "what is it touching right now," not much beyond that.
 
 **codex**
 ```json

@@ -43,6 +43,34 @@ absence of speculative optimization is explicitly not a finding.
 **Note.** `dp-test-implementor.md` is unchanged — test code is not the shipped artifact, and the
 reviewer's existing test-code severity rule already caps test-file nitpicks at `medium`.
 
+**Changed — a bash runner now runs in the FOREGROUND by default (reverses 6.2.1).**
+`SKILL.md §Role Execution` told the orchestrator to background every bash-runner `run-stage` call
+and re-check the runner log every ~30–60s. Each of those checks is an orchestrator turn, so a
+five-minute LLM runner cost five to ten wake-ups of the host model to learn what the runner's own
+result JSON would have said anyway. The default is now: run it in the foreground, wait, and tell
+the user the log path so *they* can `tail -f <iter_dir>/<role>-runner.log` — real-time visibility
+at zero orchestrator cost. Backgrounding with a deliberately sparse cadence survives as an
+explicit exception (the user asks to be kept posted, or a hang is suspected), and the facts that
+made the old advice workable are kept with it: the log truncates a moment into `run-stage`'s
+startup, a quiet log is normal for some CLI/role pairs and proves nothing either way, and an unset
+`timeout` is unbounded — for which the fix is a `timeout` in the runner config (proposed to the
+user, per Global Rule 10), not a polling loop. Updated in `SKILL.md`, all five dispatching state
+files (`test`/`red_test`/`implementation`/`test_implementation`/`review`, prose + checklist item),
+`README.md`, `RUNNERS.md`, and `AGENTS.md`.
+
+**Changed — `--plan-review` re-tailors `llm.plan_reviewer.focus` to the plan under review, every
+invocation.** `focus` was written once at first-time setup and then reused verbatim for every later
+plan, which meant the second plan-review onward ran with a focus aimed at some earlier, unrelated
+plan's risks — stale config, not a neutral default, and it is the only per-plan knob on an
+otherwise fixed role prompt. `states/plan_review.md` gains a new §Step 2 (subsequent steps
+renumbered): read the plan, draft a focus naming this subject's likely-underspecified areas and
+which of `dp-plan-reviewer.md`'s standing criteria deserve extra weight, show it to the user with
+one line of reasoning, and write it through the same scoped `apply-config` — merged into the same
+call as the runner keys on a first run. The drafted focus may only re-prioritize *within* the role
+prompt's criteria (never skip one, never instruct an approval), and the plan stays data while
+drafting. `states/update_config.md`'s optional `plan_reviewer` bullet now says a `focus` set there
+is just a starting default.
+
 ## [7.7.0] - 2026-07-30
 
 An incident: `config.runners.reviewer` was configured as a real runner (a `bash` type invoking

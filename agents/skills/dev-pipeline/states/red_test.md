@@ -8,7 +8,7 @@ The advance that landed here echoed `directive: run_tester`, `iter_dir`, and `td
   ```bash
   python3 <driver_path> run-stage --run <run_dir> --role tester --stage-input <iter_dir>/stage-input.json
   ```
-  The runner executes the configured build/install/test and writes a schema-valid `red-test-result.json` to `<iter_dir>`. For a bash runner, prefer running this in the background and checking `<iter_dir>/tester-runner.log` per [SKILL §Role Execution](../SKILL.md#-role-execution) if your host supports it (a quiet log there doesn't mean it's stuck — see that section for the check/relay cadence). Read the JSON:
+  The runner executes the configured build/install/test and writes a schema-valid `red-test-result.json` to `<iter_dir>`. For a bash runner, **run this in the foreground and wait for it to return** — the recommended default per [SKILL §Role Execution](../SKILL.md#-role-execution); backgrounding it means polling it, which costs an orchestrator turn per check and buys nothing. Point the user at `<iter_dir>/tester-runner.log` (streamed live) to `tail -f` instead. Read the JSON:
   - **`mode` is `main-session`/`subagent`** → execute the tester per [SKILL §Role Execution](../SKILL.md#-role-execution) (json role: the executor runs build/install/test and writes `red-test-result.json` to `output_file`; then `driver finalize-stage` validates it), then continue to [Step 2] below and call driver advance — do not stop here.
   - `ok: true` → a valid result was written; continue to [Step 2] below and call driver advance — do not stop here (its pass/fail is the driver's to interpret).
   - `ok: false` → every runner failed to produce a valid result (a tooling problem, not a RED/GREEN outcome); stop and report the `attempts`. **Do NOT run the build/install/test yourself** (Global Rule 3 — a handoff is a `mode` result, handled by the bullet above, never `ok: false`).
@@ -28,6 +28,6 @@ The advance that landed here echoed `directive: run_tester`, `iter_dir`, and `td
 
 **Checklist:**
 - [ ] `run-stage --role tester` returned `ok: true` (valid `red-test-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported
-- [ ] (bash runner, host permitting) ran in the background with the runner log checked periodically (a quiet log is expected for some runners, not a hang); relayed to the user only when there was something new to say
+- [ ] (bash runner) ran in the **foreground** and waited rather than backgrounding + polling; pointed the user at `<iter_dir>/tester-runner.log` for live output (background + sparse checking only on request or a suspected hang)
 - [ ] `driver advance` called; followed the reported `next_state` (the driver auto-recorded any RED-not-confirmed note)
 - [ ] A RED-not-confirmed result was left for `driver advance` to route (to `test_implementation`), not hand-fixed
