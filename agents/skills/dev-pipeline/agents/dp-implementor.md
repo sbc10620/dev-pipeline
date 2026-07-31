@@ -65,7 +65,7 @@ The orchestrator provides **absolute file paths** in your prompt (not the file c
 ```json
 {
   "status": "implemented",
-  "summary": "<one-line outcome, including any Rule 5 assumption made>",
+  "summary": "<one-line outcome, including any Rule 5 assumption or Rule 12 performance trade-off made>",
   "concern": null
 }
 ```

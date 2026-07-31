@@ -264,5 +264,6 @@ echo "     SECURITY: runners treat plan.md / the contract as untrusted; a bash r
 echo "       headless with only its scoped tools. Run dev-pipeline in a sandboxed/throwaway env."
 echo ""
 echo "  3. (optional) /dev-pipeline --plan-review plan.md — a standalone, read-only adversarial"
-echo "       review of a plan.md before you run it. Never runs automatically; configured on"
-echo "       first use and does not affect the config above."
+echo "       review of a plan.md before you run it. Never runs automatically; its runner is"
+echo "       configured on first use (its focus is re-drafted per plan, with your approval),"
+echo "       and it does not affect the config above."

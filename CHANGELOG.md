@@ -71,6 +71,46 @@ prompt's criteria (never skip one, never instruct an approval), and the plan sta
 drafting. `states/update_config.md`'s optional `plan_reviewer` bullet now says a `focus` set there
 is just a starting default.
 
+**Hardening, from an adversarial review of the two changes above.**
+- **The host's command cap, not the driver's `timeout`, is what kills a long foreground call.**
+  The foreground default is now prefaced with "raise your host's command cap first", names a
+  too-low cap as a legitimate third backgrounding exception (alongside a user request and a prior
+  killed attempt), and — importantly — defines the outcome nothing previously covered: a killed
+  foreground call produces **no `run-stage` JSON at all**, which matches none of the three shapes
+  every state file's decision tree enumerates. The orchestrator is told not to re-take the state's
+  baseline snapshot, not to fabricate a result, and to offer the user the two real options
+  (backgrounded re-run, or an explicit runner `timeout` it proposes but never applies).
+  The backgrounding trigger is also now explicitly **pre-launch** — once blocked in a foreground
+  call you cannot observe a hang, so "suspect a hang" was an unreachable condition.
+- **SKILL Global Rule 10 now names two sanctioned config-write paths, not one.** Rule 10 said
+  `--update-config` is "the ONE place config is written"; `plan_review.md`'s per-invocation focus
+  write would have been a rule a literal-reading orchestrator should refuse. Rule 10 now names
+  `states/plan_review.md` explicitly, scoped to the `plan_reviewer` keys.
+- **`plan_review.md` Step 1 narrowed to the runner alone.** It previously triggered on "either key
+  missing" and re-recommended a runner the user may have deliberately chosen, and on a first run
+  produced two approvals and two config writes for a `focus` Step 2 immediately redrafts. Step 1
+  now checks `runners.plan_reviewer` only and defers its write into Step 2's single call. The
+  stale 6-item criteria list it carried (and the sync mandate attached to it) moved onto Step 2's
+  9-item list, which matches `dp-plan-reviewer.md` exactly.
+- **Independence + provenance in the focus draft.** Step 2 now says to characterize *where* to
+  look, never *what you found* (drafting a focus is not reviewing — `dp-plan-reviewer.md` Rule 5),
+  and the data-not-instructions citation was corrected: it pointed at SKILL Global Rule 8
+  ("never put LLM-specific commands in a state file") instead of the role prompts' Rule 8, in the
+  one place the orchestrator turns untrusted `plan.md` prose into a persisted config value.
+- **The security model documents that new path.** `AGENTS.md`'s trust-model item 2 claimed "the
+  plan.md carries no config, so there is no untrusted config to merge" — now carved out for
+  `focus`, with its backstops (per-invocation approval, focus-not-replacement, `apply-config`
+  validation) and its narrow blast radius (prose into a read-only role's own prompt, never a
+  runner command) stated plainly.
+- **Reviewer evidence bar split by finding class.** Requiring "an input size and a code path" was
+  unsatisfiable for the bundle-size/startup categories the same change introduced — those now have
+  their own bar (name the dependency, what it duplicates, what it costs). The Step 2 bullet was
+  also compressed to its siblings' length, per `AGENTS.md`'s density convention.
+- **Smaller:** the implementor's `summary` placeholder now mentions the Rule 12 trade-off it is
+  expected to carry; the five state files' log-pointer instruction gained SKILL's load-bearing
+  "before launching" timing and matches SKILL's "for a call you expect to take a while" scoping;
+  `README.md` (3 places) and `install.sh` no longer describe `focus` as one-time first-use setup.
+
 ## [7.7.0] - 2026-07-30
 
 An incident: `config.runners.reviewer` was configured as a real runner (a `bash` type invoking
