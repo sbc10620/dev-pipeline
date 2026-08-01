@@ -187,24 +187,35 @@ class Pipeline:
     stage: `init` writes the contract (contract.md) from the plan body itself.
     """
 
-    def __init__(self, config, git=False, git_commit=True):
-        """`git`/`git_commit`: initialize self.project as a real git repo (with an
-        initial commit unless git_commit=False) — needed only by --worktree tests;
-        every other test leaves the default (plain temp dir, no git) unchanged."""
+    def __init__(self, config, git=False, git_commit=True, subdir=None):
+        """`git`/`git_commit`: initialize a real git repo (with an initial commit
+        unless git_commit=False) — needed by --worktree tests and by the git
+        bookkeeping suites; every other test leaves the default (plain temp dir,
+        no git) unchanged.
+
+        `subdir`: put the PROJECT ROOT in a strict subdirectory of the repo, so
+        work_root != git_root. That layout is supported (a plain subdirectory
+        project root, and the --worktree subdir case cmd_init handles) and it is
+        where the two path namespaces diverge: delta paths stay work_root-relative
+        while `<tree>:<path>` lookups are repository-root-relative. Nothing
+        exercised it before 7.9.0.
+        """
         self._tmp = tempfile.TemporaryDirectory()
-        self.project = pathlib.Path(self._tmp.name)
+        self.repo_root = pathlib.Path(self._tmp.name)
+        self.project = self.repo_root / subdir if subdir else self.repo_root
+        self.project.mkdir(parents=True, exist_ok=True)
         self._config = config
         self.run_dir = None
         self.contract_path = None
         self.work_root = None
         if git:
-            subprocess.run(["git", "init", "-q", str(self.project)], check=True)
-            subprocess.run(["git", "-C", str(self.project), "config", "user.email", "t@example.com"], check=True)
-            subprocess.run(["git", "-C", str(self.project), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "init", "-q", str(self.repo_root)], check=True)
+            subprocess.run(["git", "-C", str(self.repo_root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(self.repo_root), "config", "user.name", "Test"], check=True)
             if git_commit:
                 (self.project / ".gitkeep").write_text("", encoding="utf-8")
-                subprocess.run(["git", "-C", str(self.project), "add", ".gitkeep"], check=True)
-                subprocess.run(["git", "-C", str(self.project), "commit", "-q", "-m", "initial"], check=True)
+                subprocess.run(["git", "-C", str(self.repo_root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(self.repo_root), "commit", "-q", "-m", "initial"], check=True)
 
     def close(self):
         self._tmp.cleanup()
@@ -4380,6 +4391,481 @@ class TestPlanReview(unittest.TestCase):
         bad.write_text(json.dumps({"verdict": "bogus", "summary": "x", "findings": []}), encoding="utf-8")
         r2 = run_driver("validate-result", "--type", "plan_review", "--file", str(bad))
         self.assertNotEqual(r2.returncode, 0)
+
+
+class GitBookkeepingTestCase(PipelineTestCase):
+    """Shared fixture for the four git-bookkeeping subcommands (7.9.0).
+
+    Every subclass runs against a project root that is a STRICT SUBDIRECTORY of
+    the repository unless it says otherwise — the layout where the two path
+    namespaces diverge, and the one no test covered before.
+    """
+
+    SUBDIR = "sub"
+
+    def git_pipeline(self, subdir="sub", tdd=True, git_commit=True):
+        p = Pipeline(valid_config(tdd_mode=tdd), git=True, git_commit=git_commit, subdir=subdir)
+        self._pipelines.append(p)
+        return p
+
+    def g(self, p, *args):
+        return subprocess.run(["git", "-C", str(p.work_root), *args],
+                              capture_output=True, text=True)
+
+    def staged_content(self, p, rel):
+        """Content currently staged for a work_root-relative path.
+
+        Uses the `:./<path>` form deliberately: a bare `:<path>` is resolved
+        against the REPOSITORY root, so it simply fails when work_root is a
+        subdirectory. Same asymmetry the commands under test have to handle.
+        """
+        r = self.g(p, "show", f":./{rel}")
+        return r.stdout if r.returncode == 0 else None
+
+    def started_git(self, subdir="sub", tdd=True, git_commit=True, files=None):
+        """A git-backed run sitting in its first authoring state, with `files`
+        (a {relpath: content} dict) committed beforehand so they are 'pristine'."""
+        p = self.git_pipeline(subdir=subdir, tdd=tdd, git_commit=git_commit)
+        for rel, content in (files or {}).items():
+            fp = p.project / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        if files and git_commit:
+            subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        p.init()
+        p.advance()          # init -> test_implementation (tdd) / implementation
+        return p
+
+    def snapshot(self, p, *extra):
+        r = run_driver("snapshot-baseline", "--run", str(p.run_dir), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def collect(self, p, *extra):
+        r = run_driver("collect-delta", "--run", str(p.run_dir), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def repair(self, p, role, *extra):
+        r = run_driver("repair-boundary", "--run", str(p.run_dir), "--role", role, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+
+class TestSnapshotBaseline(GitBookkeepingTestCase):
+
+    def test_writes_baseline_with_repo_relative_prefix(self):
+        p = self.started_git()
+        j = self.snapshot(p)
+        self.assertTrue(j["ok"])
+        self.assertTrue(j["git"])
+        # work_root is <repo>/sub, so tree-object lookups need this prefix.
+        self.assertEqual(j["prefix"], "sub/")
+        self.assertTrue((p.run_dir / "baseline.json").exists())
+        # The plain-text form is still written: states/resume.md's manual recovery
+        # recipe and any pre-7.9.0 tooling read it.
+        self.assertEqual((p.run_dir / "baseline-tree.txt").read_text(encoding="utf-8").strip(),
+                         j["tree"])
+
+    def test_prefix_is_empty_at_repository_root(self):
+        p = self.started_git(subdir=None)
+        self.assertEqual(self.snapshot(p)["prefix"], "")
+
+    def test_resnapshot_same_key_is_a_successful_noop(self):
+        # NOT an error: it encodes SKILL.md's "do not re-run Step 1 after a killed
+        # run-stage" without being able to wrongly block a legitimate retry.
+        p = self.started_git()
+        first = self.snapshot(p)
+        (p.project / "role_output.py").write_text("written by the role\n", encoding="utf-8")
+        second = self.snapshot(p)
+        self.assertTrue(second["ok"])
+        self.assertFalse(second["overwritten"])
+        self.assertEqual(second["reason"], "already_snapshotted")
+        self.assertEqual(second["tree"], first["tree"])
+        # The role's output must still be visible as a delta afterwards — the
+        # whole point of refusing to re-baseline over it.
+        self.assertIn("role_output.py", self.collect(p)["changed"])
+
+    def test_force_resnapshots(self):
+        p = self.started_git()
+        first = self.snapshot(p)
+        (p.project / "role_output.py").write_text("x\n", encoding="utf-8")
+        second = self.snapshot(p, "--force")
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["overwritten"])
+        self.assertNotEqual(second["tree"], first["tree"])
+        # Having absorbed the file, the delta is now empty — which is exactly why
+        # --force belongs only in states/resume.md, after it has recorded the
+        # recovered remainder.
+        self.assertTrue(self.collect(p)["empty"])
+
+    def test_non_git_project_reports_git_false(self):
+        p = self.started()          # plain temp dir, no git
+        j = self.snapshot(p)
+        self.assertTrue(j["ok"])
+        self.assertFalse(j["git"])
+        self.assertEqual(j["reason"], "not_a_git_repo")
+
+
+class TestCollectDelta(GitBookkeepingTestCase):
+
+    def test_captures_a_path_the_role_restaged_itself(self):
+        # 7.5.1: a bare index-vs-worktree diff goes blind the moment the role (or
+        # a build_instruction it ran) re-stages its own edit.
+        p = self.started_git(files={"src/a.py": "orig\n"})
+        self.snapshot(p)
+        (p.project / "src" / "a.py").write_text("edited by the role\n", encoding="utf-8")
+        self.g(p, "add", "-A")                       # the role stages its own work
+        self.assertIn("src/a.py", self.collect(p)["changed"])
+
+    def test_unresolvable_baseline_falls_back_and_says_so(self):
+        # 7.5.3: 40 hex characters is not proof the object still resolves.
+        p = self.started_git()
+        self.snapshot(p)
+        (p.run_dir / "baseline.json").write_text(
+            json.dumps({"tree": "f" * 40, "prefix": "sub/", "state": "x", "iteration": "0"}),
+            encoding="utf-8")
+        (p.run_dir / "baseline-tree.txt").write_text("f" * 40 + "\n", encoding="utf-8")
+        j = self.collect(p)
+        self.assertFalse(j["baseline_valid"])
+        self.assertTrue(j["fallback_used"])
+        self.assertTrue(j["warnings"])
+
+    def test_falls_back_to_baseline_tree_txt_for_a_pre_7_9_run(self):
+        # An in-flight run created by 7.8.0 has no baseline.json. It must use the
+        # plain-text baseline, NOT degrade to the bare diff — that would silently
+        # drop the staged-path recovery states/resume.md exists for.
+        p = self.started_git(files={"src/a.py": "orig\n"})
+        self.snapshot(p)
+        (p.run_dir / "baseline.json").unlink()
+        (p.project / "src" / "a.py").write_text("edited\n", encoding="utf-8")
+        self.g(p, "add", "-A")
+        j = self.collect(p)
+        self.assertEqual(j["baseline_source"], "baseline-tree.txt")
+        self.assertTrue(j["baseline_valid"])
+        self.assertFalse(j["fallback_used"])
+        self.assertIn("src/a.py", j["changed"])
+
+    def test_awkward_paths_survive_intact(self):
+        # -z, not `core.quotePath=false`: git escapes non-ASCII AND embedded
+        # quotes in its human-readable output, so parsing that is lossy either
+        # way. These must round-trip into the manifest unchanged (7.4.0's class).
+        p = self.started_git()
+        self.snapshot(p)
+        awkward = ["tests/café.py", "tests/a b.py", 'tests/quote".py']
+        for rel in awkward:
+            fp = p.project / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text("x\n", encoding="utf-8")
+        j = self.collect(p)
+        for rel in awkward:
+            self.assertIn(rel, j["changed"])
+        r = run_driver("record-changes", "--run", str(p.run_dir),
+                       "--changed-file", j["changed_file"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        manifest = (p.run_dir / "changed-manifest.txt").read_text(encoding="utf-8").splitlines()
+        for rel in awkward:
+            self.assertIn(rel, manifest)
+
+    def test_excludes_pipeline_run_artifacts(self):
+        # .dev-pipeline/ is normally gitignored, but only bootstrap-config /
+        # apply-config write that entry — a hand-written config leaves the run's
+        # own state.json/baseline.json visible to git. They must never enter the
+        # delta, or repair-boundary would revert the RUNNING run's own state.
+        p = self.started_git()
+        self.snapshot(p)
+        gi = p.project / ".gitignore"
+        if gi.exists():
+            gi.unlink()
+        j = self.collect(p)
+        self.assertEqual([c for c in j["changed"] if ".dev-pipeline/" in c], [])
+
+    def test_subtract_manifest_handles_missing_empty_and_overlapping(self):
+        p = self.started_git()
+        self.snapshot(p)
+        (p.project / "one.py").write_text("1\n", encoding="utf-8")
+        (p.project / "two.py").write_text("2\n", encoding="utf-8")
+        manifest = p.run_dir / "changed-manifest.txt"
+
+        # (a) missing manifest — must NOT swallow the whole delta (the shape the
+        # replaced awk NR==FNR idiom got wrong on a run's first authoring stage).
+        self.assertFalse(manifest.exists())
+        j = self.collect(p, "--subtract-manifest")
+        self.assertIn("one.py", j["changed"])
+        self.assertIn("two.py", j["changed"])
+
+        # (b) empty manifest — same.
+        manifest.write_text("", encoding="utf-8")
+        j = self.collect(p, "--subtract-manifest")
+        self.assertIn("one.py", j["changed"])
+
+        # (c) overlapping manifest — only the unrecorded remainder survives.
+        manifest.write_text("one.py\n", encoding="utf-8")
+        j = self.collect(p, "--subtract-manifest")
+        self.assertNotIn("one.py", j["changed"])
+        self.assertIn("one.py", j["subtracted"])
+        self.assertIn("two.py", j["changed"])
+
+    def test_out_writes_where_asked(self):
+        # states/resume.md must not use the default path: the authoring state's
+        # own Step 4 overwrites it moments later, destroying the recovery record.
+        p = self.started_git()
+        self.snapshot(p)
+        (p.project / "recovered.py").write_text("x\n", encoding="utf-8")
+        out = p.run_dir / "iterations" / "0" / "resume-remainder.txt"
+        j = self.collect(p, "--out", str(out))
+        self.assertEqual(j["changed_file"], str(out))
+        self.assertIn("recovered.py", out.read_text(encoding="utf-8").splitlines())
+
+
+class TestRepairBoundary(GitBookkeepingTestCase):
+
+    def _violation(self, p):
+        """The realistic test-author-writes-production-code shape: one pristine
+        committed file edited AND staged, one new file created AND staged."""
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "keep.py").write_text("VIOLATED\n", encoding="utf-8")
+        (p.project / "src" / "brand_new.py").write_text("NEW\n", encoding="utf-8")
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        self.g(p, "add", "-A")
+
+    def test_restores_a_pristine_file_in_a_subdirectory_project(self):
+        # THE regression this command exists for. With work_root a strict
+        # subdirectory, `<tree>:src/keep.py` (work_root-relative) does not resolve
+        # — the tree is repository-rooted — so an unprefixed existence probe
+        # reports "confirmed absence" for a pristine file and the caller DELETES
+        # it. That is 7.5.2/7.5.3 all over again; the shell recipes this replaced
+        # had exactly this bug.
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        self._violation(p)
+        self.collect(p)
+        j = self.repair(p, "test_implementation")
+        self.assertTrue(j["ok"], j)
+        self.assertEqual(j["mode"], "tree")
+        keep = p.project / "src" / "keep.py"
+        self.assertTrue(keep.exists(), "pristine file was DELETED")
+        self.assertEqual(keep.read_text(encoding="utf-8"), "PRISTINE\n")
+        self.assertIn("src/keep.py", j["reverted"])
+        # A file absent from the baseline is removed, and the tests are untouched.
+        self.assertFalse((p.project / "src" / "brand_new.py").exists())
+        self.assertIn("src/brand_new.py", j["removed"])
+        self.assertTrue((p.project / "tests" / "t.py").exists())
+
+    def test_restores_the_index_too_not_just_the_worktree(self):
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        self._violation(p)
+        self.collect(p)
+        self.repair(p, "test_implementation")
+        self.assertEqual(self.staged_content(p, "src/keep.py"), "PRISTINE\n")
+
+    def test_refuses_to_revert_on_no_match(self):
+        # `violating` on no_match is EVERY changed path — reverting would delete
+        # the test author's entire output over a test_paths typo.
+        p = self.started_git(files={"src/only_prod.py": "orig\n"})
+        self.snapshot(p)
+        (p.project / "src" / "only_prod.py").write_text("changed\n", encoding="utf-8")
+        cf = p.project / "changed.txt"
+        cf.write_text("src/only_prod.py\n", encoding="utf-8")
+        j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["reason"], "no_match")
+        self.assertEqual(j["reverted"], [])
+        self.assertEqual(j["removed"], [])
+        self.assertEqual((p.project / "src" / "only_prod.py").read_text(encoding="utf-8"),
+                         "changed\n")
+
+    def test_rejects_paths_that_escape_work_root(self):
+        p = self.started_git()
+        self.snapshot(p)
+        cf = p.project / "changed.txt"
+        # Must match test_paths (so role=implementation calls it violating) while
+        # escaping work_root, or containment is never reached.
+        cf.write_text("tests/../../../etc/passwd\n", encoding="utf-8")
+        j = self.repair(p, "implementation", "--changed-file", str(cf))
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["reason"], "unsafe_path")
+        self.assertEqual(j["reverted"], [])
+        self.assertEqual(j["removed"], [])
+
+    def test_index_mode_when_the_baseline_is_unusable(self):
+        # No valid baseline: revert index-relative only, never the tree form.
+        # This branch can only ever no-op, never delete an unrelated file.
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        (p.run_dir / "baseline.json").write_text(
+            json.dumps({"tree": "f" * 40, "prefix": "sub/"}), encoding="utf-8")
+        (p.run_dir / "baseline-tree.txt").write_text("f" * 40 + "\n", encoding="utf-8")
+        (p.project / "src" / "keep.py").write_text("VIOLATED\n", encoding="utf-8")
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        cf = p.project / "changed.txt"
+        # A test file must be in the list too, or the verdict is `no_match`
+        # (nothing matched test_paths) rather than the `out_of_bounds` this
+        # exercises — and repair-boundary refuses no_match outright.
+        cf.write_text("src/keep.py\ntests/t.py\n", encoding="utf-8")
+        j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        self.assertEqual(j["mode"], "index")
+        self.assertTrue((p.project / "src" / "keep.py").exists())
+
+    def test_removal_implies_confirmed_absence_from_the_baseline(self):
+        """The precise 7.5.2/7.5.3 rule, asserted as an invariant.
+
+        A `checkout` failure cannot be induced reliably here (git replaces a
+        directory in the way, and the suite runs as root so permissions do not
+        bite), so rather than fake one this pins the rule that makes such a
+        failure harmless: a path may be REMOVED only when it is confirmed absent
+        from the baseline tree, and anything present there must have been
+        reverted or reported — never deleted.
+        """
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        base = self.snapshot(p)
+        self._violation(p)
+        self.collect(p)
+        j = self.repair(p, "test_implementation")
+
+        def in_baseline(rel):
+            # Repository-root-relative: the tree is repo-rooted even though the
+            # delta paths are work_root-relative.
+            return self.g(p, "cat-file", "-e",
+                          f"{base['tree']}:{base['prefix']}{rel}").returncode == 0
+
+        self.assertTrue(j["removed"] or j["reverted"], j)
+        for rel in j["removed"]:
+            self.assertFalse(in_baseline(rel),
+                             f"{rel} was deleted although it exists in the baseline")
+        for rel in j["reverted"] + [f["path"] for f in j["failed"]]:
+            self.assertTrue(in_baseline(rel),
+                            f"{rel} was reverted/failed although it is absent from the baseline")
+
+    def test_no_violation_is_a_clean_noop(self):
+        p = self.started_git()
+        self.snapshot(p)
+        (p.project / "tests" / "t.py").parent.mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        self.collect(p)
+        j = self.repair(p, "test_implementation")
+        self.assertTrue(j["ok"])
+        self.assertIsNone(j["reason"])
+        self.assertEqual(j["reverted"], [])
+        self.assertEqual(j["removed"], [])
+
+
+class TestPrepareReviewDiff(GitBookkeepingTestCase):
+
+    def _prepare(self, p, *extra):
+        r = run_driver("prepare-review-diff", "--run", str(p.run_dir), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def _manifest(self, p, paths):
+        (p.run_dir / "changed-manifest.txt").write_text(
+            "".join(f"{x}\n" for x in paths), encoding="utf-8")
+
+    def test_surfaces_new_files_as_new_file_hunks(self):
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "new.py").write_text("print(1)\n", encoding="utf-8")
+        self._manifest(p, ["src/new.py"])
+        out = p.run_dir / "changes.diff"
+        j = self._prepare(p, "--out", str(out))
+        self.assertTrue(j["ok"])
+        self.assertIn("new file", out.read_text(encoding="utf-8"))
+
+    def test_preserves_content_the_user_had_staged(self):
+        # `git reset -- <path>` resets that entry to HEAD, DESTROYING whatever the
+        # user had staged; the old no-manifest branch's bare `git reset` destroyed
+        # the whole index. The undo must restore, not reset.
+        p = self.started_git(files={"src/user.py": "COMMITTED\n"})
+        (p.project / "src" / "user.py").write_text("STAGED_BY_USER\n", encoding="utf-8")
+        self.g(p, "add", "src/user.py")
+        self.assertEqual(self.staged_content(p, "src/user.py"), "STAGED_BY_USER\n")
+
+        (p.project / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        self._manifest(p, ["src/new.py", "src/user.py"])
+        j = self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
+        self.assertTrue(j["index_restored"], j)
+        self.assertEqual(self.staged_content(p, "src/user.py"), "STAGED_BY_USER\n")
+        # And no stray entry was written at the repository root — the failure
+        # mode when the --index-info stream is built in the wrong namespace.
+        full = self.g(p, "ls-files", "--full-name").stdout.split("\n")
+        self.assertNotIn("src/user.py", full)
+
+    def test_leaves_no_intent_to_add_entry_behind(self):
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        self._manifest(p, ["src/new.py"])
+        self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
+        tracked = self.g(p, "ls-files", "--", "src/new.py").stdout.strip()
+        self.assertEqual(tracked, "", "an intent-to-add entry survived the restore")
+
+    def test_a_stale_manifest_path_is_reported_and_does_not_abort(self):
+        # A path created then reverted across iterations. Marking per path (not
+        # one `add -N` with the whole set) is what keeps it from silently
+        # omitting every OTHER new file.
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "real.py").write_text("x\n", encoding="utf-8")
+        self._manifest(p, ["src/gone.py", "src/real.py"])
+        out = p.run_dir / "changes.diff"
+        j = self._prepare(p, "--out", str(out))
+        self.assertTrue(j["stale_paths"], j)
+        self.assertEqual(j["stale_paths"][0]["path"], "src/gone.py")
+        self.assertIn("src/real.py", out.read_text(encoding="utf-8"))
+
+    def test_manifest_with_no_head_uses_a_worktree_diff(self):
+        # states/review.md unconditionally used `diff HEAD` on this branch, which
+        # simply fails on a repo with no commit. Fixed in 7.9.0.
+        p = self.started_git(git_commit=False)
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        self._manifest(p, ["src/new.py"])
+        out = p.run_dir / "changes.diff"
+        j = self._prepare(p, "--out", str(out))
+        self.assertTrue(j["ok"], j)
+        self.assertFalse(j["has_head"])
+        self.assertIn("new file", out.read_text(encoding="utf-8"))
+
+    def test_default_output_path_comes_from_the_landing_echo(self):
+        # Not re-derived from the iteration counters, which only coincide with the
+        # echoed changes_diff while the run sits in `review`.
+        p = self.started_git()
+        (p.run_dir / "last-advance.json").write_text(
+            json.dumps({"changes_diff": str(p.run_dir / "echoed.diff")}), encoding="utf-8")
+        self._manifest(p, [])
+        j = self._prepare(p)
+        self.assertEqual(j["diff_path"], str(p.run_dir / "echoed.diff"))
+
+
+class TestCollectDeltaIndependentOracle(GitBookkeepingTestCase):
+    """One assertion whose expectation does NOT come from git at all.
+
+    Everywhere else the pipeline now both computes and asserts the delta (the
+    e2e harness drives collect-delta and then checks its output), so a bug in
+    collect-delta would make the pipeline and its oracle agree. Here the test
+    states literally which files it touched, so the expectation is independent
+    of any git invocation the implementation happens to choose.
+    """
+
+    def test_delta_is_exactly_what_the_test_changed(self):
+        p = self.started_git(files={"src/a.py": "orig\n", "src/b.py": "orig\n"})
+        self.snapshot(p)     # absorbs everything that exists right now, plan.md included
+
+        (p.project / "src" / "a.py").write_text("edited\n", encoding="utf-8")   # modified
+        (p.project / "src" / "b.py").unlink()                                   # deleted
+        (p.project / "src" / "c.py").write_text("new\n", encoding="utf-8")      # new, untracked
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("new test\n", encoding="utf-8")
+        self.g(p, "add", "src/a.py")   # …and one of them re-staged by the role (7.5.1)
+
+        self.assertEqual(
+            set(self.collect(p)["changed"]),
+            {"src/a.py", "src/b.py", "src/c.py", "tests/t.py"},
+        )
 
 
 if __name__ == "__main__":

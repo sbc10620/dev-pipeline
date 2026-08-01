@@ -9,6 +9,92 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.9.0] - 2026-08-01
+
+The authoring/review git bookkeeping moves out of `states/*.md` prose and into `driver.py`.
+
+Four incidents in this area — 7.4.0 and 7.5.1 (reported), 7.5.2 and 7.5.3 (found by adversarial
+review of 7.5.1's fix) — all came from the same structural gap: the state files told the
+orchestrator to assemble git commands in shell, while the deterministic suite exercised a
+hand-maintained Python **mirror** of that prose in `test/e2e_lib.py`. The suite could prove the
+procedure correct; it could not catch the orchestrator misreading it. Each previous fix added
+more warning prose, until `implementation.md` and `test_implementation.md` were >50% git
+recipe — two drifting copies of the same procedure, with a third in `resume.md`. The executed
+code is now the tested code, and the mirror is deleted.
+
+**Added.**
+- `driver snapshot-baseline --run <run_dir> [--force]` — stages and snapshots the authoring
+  baseline as a tree object, checking `git add -A`'s exit status (the replaced `&&` recipe
+  short-circuited before its redirect, leaving a *stale* hash that looked fresh) and validating
+  the result resolves before writing it. Records `{tree, prefix, state, iteration, created_at}`
+  to `<run_dir>/baseline.json`, still mirroring the hash to `baseline-tree.txt`.
+  Re-snapshotting the same `(state, iteration)` is a **successful no-op**
+  (`reason: "already_snapshotted"`), not an error — it encodes SKILL.md's "do not re-run Step 1
+  after a killed `run-stage`" without being able to wrongly block a legitimate retry.
+- `driver collect-delta --run <run_dir> [--out <path>] [--subtract-manifest]` — computes the
+  delta (tracked-vs-baseline-tree ∪ untracked) and writes it one path per line. The paths never
+  pass through a shell variable, which removes the 7.4.0 word-splitting class outright.
+  `--subtract-manifest` replaces `resume.md`'s hand-rolled `awk` set difference (and the `comm`
+  collation and `NR==FNR` empty-manifest hazards documented alongside it).
+- `driver repair-boundary --run <run_dir> --role <role> [--changed-file <path>]` — reverts a
+  role's boundary violations. Refuses the `no_match` verdict outright, refuses paths that escape
+  `work_root`, and deletes only on a **confirmed absence** from the baseline tree.
+- `driver prepare-review-diff --run <run_dir> [--out <path>]` — writes the reviewer's change
+  diff and restores the index afterwards. Resolves its output path from the landing echo in
+  `last-advance.json` rather than re-deriving it from iteration counters (which only coincide
+  while the run sits in `review`).
+- `test_driver.py`: `GitBookkeepingTestCase` and 26 tests for the four commands. They run
+  against a project root in a **strict subdirectory** of the repo by default — the layout where
+  the path namespaces diverge, which nothing exercised before.
+
+**Fixed.**
+- **A pristine file could be deleted when `work_root` is a repository subdirectory.**
+  `git write-tree` snapshots the whole repository even when run from a subdirectory, and
+  `<tree>:<path>` resolves from the tree root — while `git checkout <tree> -- <path>` is
+  prefix-aware. The existence probe in the revert recipe used a work_root-relative path, so it
+  reported "confirmed absence" for a pristine tracked file and the caller took the delete
+  branch. Same failure shape as 7.5.2/7.5.3, still reachable, in both the `--worktree` subdir
+  case and a plain subdirectory project root. Every tree-object lookup now prepends
+  `rev-parse --show-prefix`.
+- **`states/review.md` used `diff HEAD` unconditionally on the manifest branch**, which fails on
+  a repository with no commit. It now uses a worktree diff when there is no HEAD, matching what
+  the fallback branch already did.
+- **The review diff's index undo destroyed staged work.** `git reset -- <path>` resets that
+  entry to HEAD rather than restoring what was there, and the no-manifest branch's bare
+  `git reset` discarded the entire index — so a user with their own staged changes lost them to
+  a review. Pre-existing entries are now captured with `ls-files -s --full-name` and restored
+  via `update-index --index-info`; only entries this command created are force-removed. This is
+  best-effort, not a guarantee: a process kill between the `add -N` and the restore still leaves
+  the marks behind, and the state file now says so.
+- **Run artifacts could enter the delta.** `.dev-pipeline/` is gitignored only when
+  `bootstrap-config`/`apply-config` wrote that entry, so a hand-written config left the run's own
+  `state.json`/`baseline.json` visible — and `repair-boundary` would then revert the running
+  run's own state. `collect-delta` now excludes them with the same pattern `record-changes` uses.
+- Non-ASCII and quote-containing paths survive the delta. `-c core.quotePath=false` (which the
+  recipes used) does not prevent git escaping an embedded quote; the commands use `-z` and split
+  on NUL instead.
+
+**Changed.**
+- `states/implementation.md`, `states/test_implementation.md`, `states/review.md` and
+  `states/resume.md` call the four commands and interpret their JSON instead of assembling git.
+  `resume.md` writes its recovered delta to `resume-remainder.txt` via `--out` (the default path
+  is overwritten by the authoring state's own Step 4 moments later), still never auto-reverts —
+  it uses `check-boundary`, never `repair-boundary`, because a crashed role's authorship is
+  ambiguous — and ends with `snapshot-baseline --force`, the one place re-baselining at an
+  already-snapshotted key is correct.
+- `cmd_check_boundary`'s judgment is extracted to `_boundary_verdict`, shared with
+  `repair-boundary` so the repair path cannot drift from the judgment path — and, critically, so
+  repair can see the `reason`. `check-boundary` itself stays **pure judgment**; callers that must
+  not auto-revert keep using it alone.
+- `e2e_lib.py` drives the new subcommands; its `_is_valid_tree`, `_delta`, `_revert_violation`
+  and `_write_review_diff` mirrors are deleted, as are the two `test_e2e.py` classes that tested
+  them (their coverage moved to `test_driver.py`, against the real commands).
+
+**Compatibility.** New subcommands only; no existing signature changed. A run created by 7.8.0
+and resumed under 7.9.0 has no `baseline.json`, so baseline resolution is a three-tier fallback
+(`baseline.json` → `baseline-tree.txt` → bare diff) and reports which tier it used — without the
+middle tier such a run would silently lose the 7.5.1 staged-path recovery.
+
 ## [7.8.0] - 2026-07-31
 
 Neither the implementor nor the reviewer had any instruction about performance. Both roles

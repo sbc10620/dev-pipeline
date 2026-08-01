@@ -87,6 +87,29 @@ python3 agents/dev-pipeline-tools/driver.py check-boundary --run <run_dir> --rol
 python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed src/a.py src/b.py
 python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed-file <path>
 
+# (7.9.0) The authoring/review git bookkeeping, owned by the driver instead of by
+# shell recipes in states/*.md. See "Change manifest" below for what each guarantees.
+
+# Stage + snapshot the authoring baseline as a tree object. Re-running for the same
+# (state, iteration) is a SUCCESSFUL no-op (reason: already_snapshotted), not an error
+# — only states/resume.md re-baselines at the same key, with --force.
+python3 agents/dev-pipeline-tools/driver.py snapshot-baseline --run <run_dir> [--force]
+
+# Compute this turn's delta (tracked-vs-baseline-tree + untracked) into a file, one
+# path per line. --subtract-manifest drops paths already recorded (states/resume.md,
+# which must also pass --out so the authoring state's own delta doesn't overwrite it).
+python3 agents/dev-pipeline-tools/driver.py collect-delta --run <run_dir> [--out <path>] [--subtract-manifest]
+
+# (TDD) Revert a role's boundary violations. Refuses outright on `no_match` (where
+# `violating` is the role's ENTIRE output, not a violation set) and on any path that
+# is not safely inside work_root; deletes only on a CONFIRMED absence from the
+# baseline tree, never because a `checkout` failed.
+python3 agents/dev-pipeline-tools/driver.py repair-boundary --run <run_dir> --role implementation [--changed-file <path>]
+
+# Write the reviewer's change diff (manifest-scoped, new files surfaced with a
+# per-path `add -N`), restoring the pre-existing index entries afterwards.
+python3 agents/dev-pipeline-tools/driver.py prepare-review-diff --run <run_dir> [--out <path>]
+
 # Print version
 python3 agents/dev-pipeline-tools/driver.py --version
 
@@ -188,14 +211,27 @@ Every **headless** LLM role (`test_implementor`, `implementor`, `tester`, `revie
 > **Run dev-pipeline in a throwaway/sandboxed environment** (container, VM, or scratch checkout), and scope each role's `--allowedTools` to the minimum: read-only roles (tester, reviewer) use a stdout-redirect command with no `Write`; only the implementor/test-author get write tools. The tool envelope is the real boundary — the role prose is defense-in-depth, not a sandbox. **`--worktree` (see "Worktree isolation" above) is a *partial* substitute, not a replacement:** it keeps a run's edits out of `project_root`'s own working tree and lets runs proceed concurrently, so an injection that only writes files is contained to a throwaway checkout the pipeline itself deletes on `done`. It does **not** replace the tool sandbox — a `main-session`/`subagent` runner still has no hard tool envelope inside that worktree (it can still run arbitrary commands, exfiltrate data, etc.), and a `--worktree` run still merges its result into `project_root` on `done`, so a malicious change that passes review still lands. Scope `--allowedTools` regardless of whether you use `--worktree`.
 
 > Architectural note: `driver` still *decides* every transition deterministically and is unit-tested with no LLM. `run-stage` is a **non-deterministic executor that lives alongside the transition logic** — it spawns the configured LLM CLI (a subprocess) but makes no LLM-based decisions, so the state machine's determinism and its tests are unchanged. Run-stage is exercised in tests with dummy `echo`/`touch` runners.
+>
+> **Blast radius (7.9.0).** The driver is no longer only a decider plus one executor: `repair-boundary` deletes files in `work_root` and `prepare-review-diff` mutates its index. Before 7.9.0 the driver's git writes were confined to the worktree lifecycle and everything else was the orchestrator's shell. Both new capabilities are deterministic and unit-tested (which is the point — the shell they replace was neither), but treat `work_root` as genuinely writable by the driver now, not just by runners. `repair-boundary` is the narrowest surface: it acts only on paths a boundary verdict already flagged, refuses the `no_match` verdict, refuses any path that is absolute / contains `..` / resolves outside `work_root`, and deletes only on a confirmed absence from the baseline tree.
 
 ### Change manifest (commit/review scope)
 
 Each authoring state (`test_implementation`, `implementation`) computes its agent's delta `work_root`-relative (`git -C <work_root> diff <baseline-tree> --name-only --relative` + `ls-files --others`) and passes it to `driver record-changes`, which appends it (deduped, `.dev-pipeline/` excluded) to `<run_dir>/changed-manifest.txt`. `work_root` is `project_root` unless `--worktree` was used (see "Worktree isolation" below), in which case it's the isolated checkout — the manifest, commit, and review diff all operate there, never against `project_root`'s own working tree. The `done` commit stages **only** manifest paths (`git add -A -- <path>`, so deletions commit too) instead of `git add -A`; the `review` diff scopes to the same set. This keeps untracked junk *not produced by the authoring agents themselves* out of both without per-run `.gitignore` upkeep — build/test caches are generated in the separate `test` state (after the delta snapshot, before the next baseline), so they are absorbed and excluded; an artifact an authoring agent writes during its own turn would still be recorded. If the manifest is absent (run started by an older driver), `done` falls back to `git add -A` and warns. Note: a codex reviewer (if you configure one) discovers changes from the working tree itself (at `work_root`) and is **not** constrained by the manifest. Note also (since 2.3.0): the implementor build-checks its code, so its delta can include build artifacts — gitignored ones are excluded by `--exclude-standard`, but keep build output gitignored and outside `test_paths` so it neither pollutes the commit nor trips the boundary check.
 
-**Why the delta is a tree diff, not an index diff (7.5.1).** Each authoring state's Step 1 follows its `git add -A` with `git write-tree`, and the resulting tree hash (`<run_dir>/baseline-tree.txt`) is the delta's baseline. `git diff <tree>` **without** `--cached` reports changes between that tree and the working tree **regardless of what is currently staged**, so a path the role — or a `build_instruction` it runs via Bash — re-stages with its own `git add` still appears. The bare `git diff` this replaced compared only working-tree-vs-index and went blind the moment anything was re-staged (a re-staged path is neither unstaged nor `--others`), silently dropping it from the manifest, the review diff, and `done`'s commit — which actively discards it, since `done` clears the index before staging manifest paths. The baseline must stay **per-entry**: diffing against `HEAD`, or unioning in `git diff --cached`, would report everything staged since the run began — nothing commits until `done`, so that means the previous iteration's files, the `test` state's caches, and any pre-run dirty edit, resurfacing them in the next role's delta and tripping false boundary violations. `driver.py`'s own manual no-`last-advance.json` recovery recipe (`git diff HEAD --name-only --relative`) is intentionally left `HEAD`-scoped and unrelated — its job there is "recover everything the run has produced," and `record-changes` dedupes.
+**The driver owns this choreography, not the state files (7.9.0).** Every git command described in the rest of this section runs inside `driver.py` — `snapshot-baseline`, `collect-delta`, `repair-boundary`, `prepare-review-diff` — and the state files call those four and read their JSON. Before 7.9.0 the same logic lived as shell recipes in `states/implementation.md`, `states/test_implementation.md`, `states/review.md` and `states/resume.md`, with `test/e2e_lib.py` holding a hand-maintained **Python mirror** of it for the deterministic suite. That arrangement meant the tested code and the executed code were different artifacts: the suite proved the *procedure* correct while every incident in this area (7.4.0, 7.5.1, 7.5.2, 7.5.3) came from the orchestrator *misreading the prose*. The mirror is deleted; the harness now drives the same subcommands the orchestrator does.
 
-**The baseline tree is a dangling object — validate it resolves before trusting it (7.5.3).** Nothing pins `<run_dir>/baseline-tree.txt`'s tree to a ref; it is reachable only via the index's cache-tree extension, which the role's own `git add` invalidates, so a `git gc` a `build_instruction` happens to run can prune it. A hash that is merely 40 hex characters does not prove the object still resolves — the state files therefore run `git cat-file -t <hash>` and require it to print exactly `tree` before using it for either the delta or a revert; anything else (missing file, empty, unresolvable, or the `diff` itself failing — a pipeline's exit status is only its last command's, so this is checked as a separate command) takes the documented bare-diff fallback instead. **A violating path is reverted from the baseline tree only when that validation passed** (`git checkout <tree> -- <p>`, restoring index *and* working tree) — and even then, an existence check (`git cat-file -e <tree>:<p>`) decides whether to check out or remove, rather than trusting `checkout`'s exit code alone. Two real incidents motivated this: 7.5.2 found that an unconditional revert deleted a pristine file when the baseline file was simply absent; 7.5.3 found the same class of deletion reachable through a baseline hash that was present, 40 characters, and merely un-resolvable. On the fallback path, a violation is reverted from the **index** instead (`git checkout -- <p>` / `rm -f <p>`), which can only ever no-op, never delete an unrelated file.
+Two consequences worth stating plainly, because they widen what the driver does:
+
+- **`repair-boundary` deletes user files** and **`prepare-review-diff` mutates the index.** Until 7.9.0 the driver's only git writes were the worktree lifecycle (`init --worktree`, `cleanup-worktree`); everything touching the working tree was the orchestrator's shell. This is a deliberate trade — the alternative is an LLM assembling `rm -f` and `git checkout` from prose, which is exactly what produced 7.5.2 and 7.5.3 — but it is a real widening of blast radius. `repair-boundary` accordingly refuses any path that is absolute, contains `..`, or resolves (symlinks followed) outside `work_root`, and refuses the `no_match` verdict outright.
+- **Delta paths and tree-object paths are different namespaces.** `git write-tree` snapshots the WHOLE repository even when run from a subdirectory, and `<tree>:<path>` resolves from the tree root — while `git checkout <tree> -- <path>` takes a pathspec and *is* prefix-aware. So a `cat-file -e` existence probe needs `rev-parse --show-prefix` prepended and a `checkout` does not. The shell recipes did not do this, which made the existence probe report "confirmed absence" for a pristine file whenever `work_root` was a strict subdirectory of the repo (reachable both via `--worktree` and via a plain subdirectory project root) — and the caller then deleted it. The same asymmetry bites `update-index --index-info`, whose *stream* is read repository-root-relative while `ls-files -s` prints work_root-relative and `update-index --force-remove`'s pathspec is work_root-relative; `prepare-review-diff` captures with `--full-name` for exactly this reason.
+
+**Why the delta is a tree diff, not an index diff (7.5.1).** `snapshot-baseline` follows its `git add -A` with `git write-tree`, and the resulting tree hash (`<run_dir>/baseline.json`, mirrored to `baseline-tree.txt`) is the delta's baseline. `git diff <tree>` **without** `--cached` reports changes between that tree and the working tree **regardless of what is currently staged**, so a path the role — or a `build_instruction` it runs via Bash — re-stages with its own `git add` still appears. The bare `git diff` this replaced compared only working-tree-vs-index and went blind the moment anything was re-staged (a re-staged path is neither unstaged nor `--others`), silently dropping it from the manifest, the review diff, and `done`'s commit — which actively discards it, since `done` clears the index before staging manifest paths. The baseline must stay **per-entry**: diffing against `HEAD`, or unioning in `git diff --cached`, would report everything staged since the run began — nothing commits until `done`, so that means the previous iteration's files, the `test` state's caches, and any pre-run dirty edit, resurfacing them in the next role's delta and tripping false boundary violations. `driver.py`'s own manual no-`last-advance.json` recovery recipe (`git diff HEAD --name-only --relative`) is intentionally left `HEAD`-scoped and unrelated — its job there is "recover everything the run has produced," and `record-changes` dedupes.
+
+**The baseline tree is a dangling object — validate it resolves before trusting it (7.5.3).** Nothing pins the baseline's tree to a ref; it is reachable only via the index's cache-tree extension, which the role's own `git add` invalidates, so a `git gc` a `build_instruction` happens to run can prune it. A hash that is merely 40 hex characters does not prove the object still resolves — `collect-delta` and `repair-boundary` therefore run `git cat-file -t <hash>` and require it to print exactly `tree` before using it; anything else (missing file, empty, unresolvable, or the `diff` itself failing, checked separately from the untracked half) takes the bare-diff fallback and reports `fallback_used: true` with a warning. **A violating path is reverted from the baseline tree only when that validation passed** (`git checkout <tree> -- <p>`, restoring index *and* working tree) — and even then, a prefix-aware existence check (`git cat-file -e <tree>:<prefix><p>`) decides whether to check out or remove, rather than trusting `checkout`'s exit code alone. Two real incidents motivated this: 7.5.2 found that an unconditional revert deleted a pristine file when the baseline file was simply absent; 7.5.3 found the same class of deletion reachable through a baseline hash that was present, 40 characters, and merely un-resolvable. On the fallback path, a violation is reverted from the **index** instead, which can only ever no-op, never delete an unrelated file.
+
+**Baseline resolution is a three-tier fallback (7.9.0).** `baseline.json` → `baseline-tree.txt` → nothing. The middle tier exists so a run created by an older driver and resumed under this one keeps its staged-path recovery instead of silently degrading to a bare diff; `collect-delta` reports which tier it used as `baseline_source`. `snapshot-baseline` writes both files, and its `prefix` field is recorded for audit only — the value is recomputed live from `work_root` on every use, since it is a property of the checkout rather than of the snapshot.
+
+**Run artifacts are excluded from the delta unconditionally (7.9.0).** `.dev-pipeline/` is normally gitignored, but only `bootstrap-config`/`apply-config` write that entry — a hand-written config leaves the run's own `state.json`/`baseline.json` visible to git. `collect-delta` excludes them with the same pattern `record-changes` uses, so the delta, the manifest and the repair set agree regardless of `.gitignore`; without it, `repair-boundary` could revert the running run's own state.
 
 **Passing the delta to `check-boundary`/`record-changes` (7.4.0).** `--changed-file <path>` (one path per line) is preferred over `--changed <path1> <path2> ...` for anything but a handful of literal paths — the state files write the delta straight to a file (`git diff --name-only ... > path`, no shell variable involved) instead of interpolating it into `--changed`. This exists because a shell variable holding a multi-line delta, re-expanded unquoted, word-splits differently across shells (bash does by default; zsh does not unless `${=VAR}`/an array/`setopt SH_WORD_SPLIT` is used) — a real incident collapsed a 13-path delta into one corrupted `changed-manifest.txt` line this way, which then made `done`'s commit silently no-op (see below). Both subcommands also reject any single `--changed`/`--changed-file` entry containing an embedded newline (always a concatenation artifact, never legitimate) and surface one containing embedded whitespace-but-no-newline as a non-fatal `warnings` entry (ambiguous — a real path may contain a space) rather than guessing either way. `states/done.md`'s manifest-staging loop no longer swallows a `git add -A -- <path>` failure silently either: it always surfaces failed paths (with git's own error text) to the user, but does not treat "nothing got staged" as fatal on its own — a normal multi-iteration run legitimately reverts files it created, and that also fails `add -A` on a corrupted-manifest-line's usual signature (a genuinely reverted path is *not* silently no-op'd by git itself — the driver's own testing confirmed `add -A` returns exit 128 for it, same as a corrupted line; only the `|| true` used to make it look silent).
 
@@ -241,7 +277,7 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 |---|---|
 | `agents/dev-pipeline-tools/driver.py` | State machine — single source of truth for state transitions |
 | `agents/dev-pipeline-tools/test/test_driver.py` | Deterministic black-box tests for the driver (CLI subprocess; no LLM) |
-| `agents/dev-pipeline-tools/test/test_e2e.py` + `e2e_lib.py` | Deterministic end-to-end run via dummy bash runners (`e2e_lib.py` = shared engine mirroring `states/*.md`; no LLM) |
+| `agents/dev-pipeline-tools/test/test_e2e.py` + `e2e_lib.py` | Deterministic end-to-end run via dummy bash runners (`e2e_lib.py` = shared engine driving the same driver subcommands `states/*.md` do; no LLM) |
 | `agents/dev-pipeline-tools/test/e2e_llm.py` | Real-LLM end-to-end harness (same engine, `claude` runners; opt-in) |
 | `agents/dev-pipeline-tools/schemas/` | JSON schemas for config, test-result, review-result, state, implementor-result (shared by `implementor`/`test_implementor`), plan-review-result |
 | `agents/dev-pipeline-tools/config.example.json` | Seed config (English defaults, placeholder tester instructions, `unconfigured` runners) |
@@ -277,7 +313,8 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 ├── contract.md          # the plan body (whole plan.md), written by init; the contract for test author, implementor + reviewer (TDD: incl. ## Interface)
 ├── attempts.md          # failure log appended by `advance` on every test_implementation/test/review retry; passed to authors
 ├── changed-manifest.txt # files the authoring agents produced (record-changes); commit + review diff use only these
-├── baseline-tree.txt    # (7.5.1) current authoring stage's git write-tree baseline; validated with cat-file -t before use (7.5.3) — the delta/revert diff against this when valid, index-relative on the documented fallback otherwise
+├── baseline.json        # (7.9.0) current authoring stage's baseline: {tree, prefix, state, iteration, created_at}; written by snapshot-baseline, read by collect-delta/repair-boundary
+├── baseline-tree.txt    # (7.5.1) the same tree hash in plain text; still written for hand recovery and for runs created before baseline.json existed (the second fallback tier). Validated with cat-file -t before use (7.5.3)
 ├── last-advance.json    # the most recent advance's full landing echo; `driver resume` replays it to continue an interrupted run
 ├── config.snapshot.json
 └── iterations/<n>/
@@ -286,6 +323,9 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
     ├── review-result.json
     ├── implementor-result.json        # required (6.6.0+): implementor's status (implemented|blocked) + concern, alongside its code delta
     ├── test_implementor-result.json   # required (6.6.0+): same, for the test author (TDD only) — shares implementor-result.schema.json
+    ├── changed-paths.txt              # (7.9.0) this turn's delta, written by collect-delta; the --changed-file input to check-boundary/repair-boundary/record-changes
+    ├── resume-remainder.txt           # (7.9.0) resume re-entry only: collect-delta --subtract-manifest --out, i.e. the interrupted stage's unrecorded output. A separate path deliberately — the authoring state's own Step 4 overwrites changed-paths.txt
+    ├── changes.diff                   # the reviewer's change diff (prepare-review-diff); path comes from the advance echo
     └── <role>-runner.log              # a bash runner's combined stdout+stderr, streamed live (6.2.0); see RUNNERS.md
 ```
 
@@ -321,11 +361,23 @@ Tests live in `agents/dev-pipeline-tools/test/`, drive `driver.py` as a CLI subp
 way the SKILL does), and use the standard library only — no LLM/codex invoked:
 
 - **`test_driver.py`** — deterministic unit tests for the state machine (transitions, the
-  review gate, schema validation, auxiliary subcommands).
-- **`test_e2e.py`** (+ `e2e_lib.py`, the shared orchestration engine mirroring `states/*.md`)
+  review gate, schema validation, auxiliary subcommands) **and for the git bookkeeping
+  subcommands** (`GitBookkeepingTestCase` and its subclasses). Those run against a project
+  root in a **strict subdirectory** of the repo by default (`Pipeline(subdir=...)`), because
+  that is where the delta and tree-object path namespaces diverge — nothing exercised it
+  before 7.9.0, and the bug it hides deletes pristine files.
+- **`test_e2e.py`** (+ `e2e_lib.py`, the shared orchestration engine)
   — a deterministic full `init → … → done` run via **dummy bash runners** (file roles write
-  real files, JSON roles `cat` a canned result), covering the TDD and legacy flows. When you
-  change the git choreography in a state file, update `e2e_lib.py` to match.
+  real files, JSON roles `cat` a canned result), covering the TDD and legacy flows. Since
+  7.9.0 `e2e_lib.py` **drives the driver's own subcommands** for the git choreography rather
+  than reimplementing them, so it can no longer drift from what the state files do; when you
+  change a state file's *step sequence*, update it to match.
+
+  One caveat this creates: the harness now both computes and asserts the delta, so
+  `boundary[].changed` is no longer independent evidence.
+  `TestCollectDeltaIndependentOracle` keeps one assertion whose expectation is written by
+  hand rather than derived from git, so a bug in `collect-delta` cannot make the pipeline
+  and its oracle agree.
 - **`e2e_llm.py`** — the same engine wired to real `claude` runners (opt-in; skipped without
   the CLI on `PATH`).
 

@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.8.0"
+__version__ = "7.9.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -2346,6 +2346,35 @@ def _resolve_changed_paths(args) -> "tuple[list[str], list[str]]":
 # Subcommand: check-boundary (TDD role isolation)
 # ---------------------------------------------------------------------------
 
+def _boundary_verdict(test_paths: list, changed: list, role: str) -> "tuple[bool, str | None, list, str]":
+    """Pure boundary judgment, shared by check-boundary and repair-boundary.
+
+    Returns (ok, reason, violating, message). Extracted so the repair path
+    cannot drift from the judgment path — and, critically, so repair can SEE
+    the reason: on `no_match` the `violating` list is every changed path (the
+    test author's entire output), which must never be reverted. That case means
+    test_paths is misconfigured, not that the role misbehaved.
+    """
+    in_tests = [c for c in changed if matches_test_paths(c, test_paths)]
+    out_tests = [c for c in changed if not matches_test_paths(c, test_paths)]
+
+    if role == "test_implementation":
+        if changed and not in_tests:
+            return (False, "no_match", out_tests,
+                    "No changed file matched test_paths. test_paths is likely misconfigured "
+                    "for this project's layout — fix it before continuing (do not loop).")
+        ok = len(out_tests) == 0
+        return (ok, None if ok else "out_of_bounds", out_tests,
+                "" if ok else "The test author modified non-test (production) files; "
+                              "those changes must be reverted.")
+    if role == "implementation":
+        ok = len(in_tests) == 0
+        return (ok, None if ok else "touched_tests", in_tests,
+                "" if ok else "The implementor modified test files; tests are the test "
+                              "author's domain and those changes must be reverted.")
+    die(f"Unknown role: {role}")
+
+
 def cmd_check_boundary(args) -> None:
     """Deterministically check that a role only touched files it is allowed to.
 
@@ -2356,7 +2385,9 @@ def cmd_check_boundary(args) -> None:
 
     The driver owns the glob match so the decision is reproducible and unit
     tested, instead of leaving it to LLM prose in the SKILL. Nothing is deleted
-    here — the SKILL decides how to react to a violation.
+    here — this stays PURE judgment (`repair-boundary` is the command that acts
+    on a violation), so callers that must not auto-revert (states/resume.md,
+    where a crashed role's authorship is ambiguous) can keep using it alone.
     """
     run_dir = pathlib.Path(args.run).resolve()
     cfg = load_json(run_dir / "config.snapshot.json")
@@ -2366,29 +2397,9 @@ def cmd_check_boundary(args) -> None:
 
     changed_raw, changed_warnings = _resolve_changed_paths(args)
     changed = [c for c in changed_raw if c.strip()]
-    in_tests = [c for c in changed if matches_test_paths(c, test_paths)]
-    out_tests = [c for c in changed if not matches_test_paths(c, test_paths)]
-
-    if args.role == "test_implementation":
-        if changed and not in_tests:
-            emit({"ok": False, "reason": "no_match", "role": args.role, "violating": out_tests,
-                  "warnings": changed_warnings,
-                  "message": "No changed file matched test_paths. test_paths is likely misconfigured "
-                             "for this project's layout — fix it before continuing (do not loop)."})
-            return
-        ok = len(out_tests) == 0
-        emit({"ok": ok, "reason": None if ok else "out_of_bounds", "role": args.role,
-              "violating": out_tests, "warnings": changed_warnings,
-              "message": "" if ok else "The test author modified non-test (production) files; "
-                                       "those changes must be reverted."})
-    elif args.role == "implementation":
-        ok = len(in_tests) == 0
-        emit({"ok": ok, "reason": None if ok else "touched_tests", "role": args.role,
-              "violating": in_tests, "warnings": changed_warnings,
-              "message": "" if ok else "The implementor modified test files; tests are the test "
-                                       "author's domain and those changes must be reverted."})
-    else:
-        die(f"Unknown role: {args.role}")
+    ok, reason, violating, message = _boundary_verdict(test_paths, changed, args.role)
+    emit({"ok": ok, "reason": reason, "role": args.role, "violating": violating,
+          "warnings": changed_warnings, "message": message})
 
 
 # ---------------------------------------------------------------------------
@@ -2441,6 +2452,531 @@ def cmd_record_changes(args) -> None:
 
     emit({"recorded": incoming, "skipped": skipped, "warnings": changed_warnings,
           "manifest_path": str(manifest_path), "total": len(merged)})
+
+
+# ---------------------------------------------------------------------------
+# Subcommands: git bookkeeping (baseline / delta / boundary repair / review diff)
+# ---------------------------------------------------------------------------
+#
+# These four own the git choreography that used to live as shell recipes inside
+# states/implementation.md, states/test_implementation.md, states/review.md and
+# states/resume.md. Moving them here makes the executed code the *tested* code:
+# the deterministic suite previously exercised a hand-maintained Python mirror of
+# that prose (test/e2e_lib.py), which could not catch a misreading of the prose
+# itself — and every incident in this area (7.4.0, 7.5.1, 7.5.2, 7.5.3) lived in
+# exactly that gap.
+#
+# TWO PATH NAMESPACES, deliberately not interchangeable:
+#   * DELTA paths are work_root-relative (`git -C <work_root> diff --relative`,
+#     `ls-files --others`). test_paths globs match against these.
+#   * TREE-OBJECT paths are repository-root-relative. `git write-tree` snapshots
+#     the WHOLE repository even when run from a subdirectory, and `<tree>:<path>`
+#     resolves from the tree root — while `git checkout <tree> -- <path>` takes a
+#     pathspec and IS prefix-aware. That asymmetry is why every `cat-file` lookup
+#     below prepends `prefix` (from `rev-parse --show-prefix`) and every
+#     `checkout` does not. Getting this wrong makes the existence probe report
+#     "confirmed absence" for a pristine file whenever work_root is a strict
+#     subdirectory of the repo (reachable via --worktree, see cmd_init, and via a
+#     plain subdirectory project root) — and the caller then DELETES it. The
+#     shell recipes these commands replace had this bug.
+
+
+def _run_work_root(run_dir: pathlib.Path) -> pathlib.Path:
+    """The directory every git command in this section runs against: work_root
+    (the isolated checkout under --worktree), never project_dir. Falls back the
+    same way cmd_advance's echo does, so a run predating work_root still works."""
+    state = load_state(run_dir)
+    return pathlib.Path(state.get("work_root") or state.get("project_dir") or str(run_dir))
+
+
+def _is_git_repo(work_root: pathlib.Path) -> bool:
+    return _git(work_root, "rev-parse", "--git-dir").returncode == 0
+
+
+def _git_prefix(work_root: pathlib.Path) -> str:
+    """work_root's path relative to the repository root ('' at the root, else
+    'sub/'). A property of work_root, not of any snapshot — so it is recomputed
+    live rather than trusted from baseline.json, which also makes it correct for
+    a run created before baseline.json existed."""
+    r = _git(work_root, "rev-parse", "--show-prefix")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _git_z(work_root: pathlib.Path, *args: str) -> "tuple[int, list[str]]":
+    """Run a git command whose output is NUL-separated (-z) and split it.
+
+    -z is why this section does not need `-c core.quotePath=false`: git only
+    quotes/escapes paths in its human-readable output. With -z the bytes are
+    literal, so a non-ASCII name (café.txt) or one containing a quote or a
+    newline survives intact — which the shell recipes could not guarantee even
+    with quotePath disabled."""
+    r = _git(work_root, *args)
+    if r.returncode != 0:
+        return r.returncode, []
+    return 0, [p for p in r.stdout.split("\0") if p]
+
+
+def _write_text_atomic(path: pathlib.Path, text: str) -> None:
+    """Same durability contract as save_json, for the plain-text artifacts."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _valid_tree(work_root: pathlib.Path, tree: str) -> bool:
+    """A 40-hex value is not proof the object still resolves — a pruned tree (a
+    `git gc` some build_instruction ran) looks identical. `cat-file -t` must
+    actually print `tree` (7.5.3)."""
+    if not tree:
+        return False
+    r = _git(work_root, "cat-file", "-t", tree)
+    return r.returncode == 0 and r.stdout.strip() == "tree"
+
+
+def _read_baseline(run_dir: pathlib.Path, work_root: pathlib.Path) -> dict:
+    """Resolve this run's baseline tree through the three-tier fallback.
+
+    baseline.json (7.9.0+) -> baseline-tree.txt (a run created by an older
+    driver, or hand-recovered) -> nothing. The middle tier is what keeps an
+    in-flight 7.8.0 run resumable under this driver with its staged-path
+    recovery (7.5.1) intact instead of silently degrading to a bare diff.
+    """
+    info = {"tree": None, "source": "none", "valid": False}
+    bj = run_dir / "baseline.json"
+    bt = run_dir / "baseline-tree.txt"
+    raw = ""
+    if bj.exists():
+        try:
+            raw = (load_json(bj).get("tree") or "").strip()
+            info["source"] = "baseline.json"
+        except SystemExit:
+            raise
+        except Exception:
+            raw = ""
+    if not raw and bt.exists():
+        try:
+            raw = bt.read_text(encoding="utf-8").strip()
+            info["source"] = "baseline-tree.txt"
+        except OSError:
+            raw = ""
+    if raw and _valid_tree(work_root, raw):
+        info["tree"] = raw
+        info["valid"] = True
+    elif raw:
+        # Present but unusable — distinct from "never written", because it means
+        # the delta silently loses anything the role staged itself.
+        info["source"] = info["source"] + " (unresolvable)"
+    return info
+
+
+def _compute_delta(work_root: pathlib.Path, tree: "str | None") -> "tuple[list[str], bool]":
+    """This turn's delta, work_root-relative: everything differing from `tree`
+    plus new untracked files. Returns (paths, diff_failed).
+
+    Diffing a TREE-ISH (not --cached, not the bare index) is what makes this
+    independent of what is currently staged — a path the role re-staged with its
+    own `git add` is neither unstaged nor untracked, so the pre-7.5.1 bare index
+    diff went blind to it. `tree=None` is the documented fallback form.
+    """
+    if tree:
+        rc, tracked = _git_z(work_root, "diff", tree, "--name-only", "-z", "--relative")
+    else:
+        rc, tracked = _git_z(work_root, "diff", "--name-only", "-z", "--relative")
+    if rc != 0:
+        return [], True
+    _, untracked = _git_z(work_root, "ls-files", "--others", "--exclude-standard", "-z")
+    merged = set()
+    for p in list(tracked) + list(untracked):
+        p = p.strip()
+        if p.startswith("./"):
+            p = p[2:]
+        # Pipeline run artifacts (contract.md, state.json, baseline.json, the
+        # very files these commands write) are never a role's output. They are
+        # normally gitignored — but only `bootstrap-config`/`apply-config` add
+        # that entry, so a hand-written config leaves them visible, and then a
+        # delta that includes them makes repair-boundary revert the RUNNING
+        # run's own state. record-changes already excludes them with this same
+        # pattern; excluding them here too keeps the delta, the manifest and the
+        # repair set consistent regardless of .gitignore.
+        if p and not _DEV_PIPELINE_RE.search(p):
+            merged.add(p)
+    return sorted(merged), False
+
+
+def _manifest_lines(run_dir: pathlib.Path) -> list:
+    m = run_dir / "changed-manifest.txt"
+    if not m.exists():
+        return []
+    return [ln for ln in m.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def cmd_snapshot_baseline(args) -> None:
+    """Stage a boundary/manifest baseline and snapshot it as a tree object.
+
+    Replaces `git add -A && git write-tree > baseline-tree.txt`, whose `&&`
+    short-circuit meant a failed `add -A` left a STALE hash from a previous
+    entry in place, indistinguishable from a fresh one.
+
+    Re-snapshotting the same (state, iteration) is a NO-OP reported as success,
+    not an error: it encodes SKILL.md's "do not re-run Step 1 after a killed
+    run-stage" without being able to wrongly block a legitimate retry. Resume
+    deliberately re-baselines at the same key and passes --force.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    work_root = _run_work_root(run_dir)
+    state = load_state(run_dir)
+    cur_state = state.get("state", "")
+    cur_iter = get_iter_path(run_dir, state).name
+
+    if not _is_git_repo(work_root):
+        emit({"ok": True, "git": False, "tree": None, "prefix": "", "state": cur_state,
+              "iteration": cur_iter, "overwritten": False, "reason": "not_a_git_repo",
+              "message": "work_root is not a git repository — the role boundary cannot be "
+                         "enforced and no delta can be computed."})
+        return
+
+    bj = run_dir / "baseline.json"
+    if bj.exists() and not args.force:
+        try:
+            prev = load_json(bj)
+        except SystemExit:
+            raise
+        except Exception:
+            prev = {}
+        if prev.get("state") == cur_state and str(prev.get("iteration")) == cur_iter:
+            emit({"ok": True, "git": True, "tree": prev.get("tree"),
+                  "prefix": _git_prefix(work_root), "state": cur_state, "iteration": cur_iter,
+                  "overwritten": False, "reason": "already_snapshotted",
+                  "message": "A baseline for this state/iteration already exists; keeping it "
+                             "(re-snapshotting here would erase the role's own delta). Pass "
+                             "--force only when deliberately re-baselining, e.g. after resume "
+                             "has recovered the interrupted stage's delta."})
+            return
+
+    add = _git(work_root, "add", "-A")
+    if add.returncode != 0:
+        emit({"ok": False, "git": True, "reason": "add_failed",
+              "message": (add.stderr or add.stdout).strip(),
+              "state": cur_state, "iteration": cur_iter})
+        return
+    wt = _git(work_root, "write-tree")
+    tree = wt.stdout.strip()
+    if wt.returncode != 0 or not tree:
+        emit({"ok": False, "git": True, "reason": "write_tree_failed",
+              "message": (wt.stderr or wt.stdout).strip(),
+              "state": cur_state, "iteration": cur_iter})
+        return
+    if not _valid_tree(work_root, tree):
+        emit({"ok": False, "git": True, "reason": "tree_unresolvable", "tree": tree,
+              "message": "git write-tree returned a hash that does not resolve to a tree object.",
+              "state": cur_state, "iteration": cur_iter})
+        return
+
+    prefix = _git_prefix(work_root)
+    overwritten = bj.exists()
+    save_json(bj, {"tree": tree, "prefix": prefix, "state": cur_state,
+                   "iteration": cur_iter, "created_at": now_iso()})
+    # Kept alongside baseline.json: states/resume.md's manual recovery recipe and
+    # any run created by an older driver read this plain-text form.
+    _write_text_atomic(run_dir / "baseline-tree.txt", tree + "\n")
+    emit({"ok": True, "git": True, "tree": tree, "prefix": prefix, "state": cur_state,
+          "iteration": cur_iter, "overwritten": overwritten, "reason": None})
+
+
+def cmd_collect_delta(args) -> None:
+    """Compute this turn's delta and write it one path per line.
+
+    The paths never pass through a shell variable — they stay a list[str] inside
+    this process until they are written — which removes the word-splitting class
+    outright (7.4.0: a multi-path delta collapsed into a single corrupted
+    manifest line because bash and zsh disagree on unquoted expansion).
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    work_root = _run_work_root(run_dir)
+    state = load_state(run_dir)
+    out = pathlib.Path(args.out) if args.out else get_iter_path(run_dir, state) / "changed-paths.txt"
+
+    if not _is_git_repo(work_root):
+        emit({"ok": True, "git": False, "changed": [], "count": 0, "empty": True,
+              "baseline_source": "none", "baseline_valid": False, "fallback_used": False,
+              "subtracted": [], "changed_file": str(out), "warnings": [],
+              "message": "work_root is not a git repository — no delta to compute."})
+        return
+
+    info = _read_baseline(run_dir, work_root)
+    changed, diff_failed = _compute_delta(work_root, info["tree"])
+    fallback_used = not info["valid"] or diff_failed
+    if diff_failed and info["valid"]:
+        # cat-file said `tree` moments ago but the diff itself failed — treat it
+        # exactly like an unusable baseline rather than reporting a truncated,
+        # untracked-only delta as if it were complete.
+        changed, _ = _compute_delta(work_root, None)
+
+    subtracted = []
+    if args.subtract_manifest:
+        recorded = set(_manifest_lines(run_dir))
+        subtracted = [p for p in changed if p in recorded]
+        changed = [p for p in changed if p not in recorded]
+
+    _write_text_atomic(out, "".join(f"{p}\n" for p in changed))
+
+    warnings = []
+    if fallback_used:
+        warnings.append(
+            "Baseline unusable ({}), so the delta was computed against the index instead of a "
+            "tree object — a path the role staged itself may be missing from it."
+            .format(info["source"]))
+    emit({"ok": True, "git": True, "changed": changed, "count": len(changed),
+          "empty": len(changed) == 0, "baseline_source": info["source"],
+          "baseline_valid": info["valid"], "fallback_used": fallback_used,
+          "subtracted": subtracted, "changed_file": str(out), "warnings": warnings})
+
+
+def _containment_error(work_root: pathlib.Path, p: str) -> "str | None":
+    """Reject anything that could make the revert touch a file outside work_root.
+
+    repair-boundary is the driver's first subcommand that deletes user files, and
+    its input is a path list derived from git output that the orchestrator may
+    have edited. matches_test_paths is pure string matching, so it happily
+    classifies '../../etc/x' as out-of-bounds and hands it over as `violating`.
+    """
+    if not p or p.strip() != p.strip("\0"):
+        return "empty or malformed path"
+    if pathlib.PurePosixPath(p).is_absolute() or os.path.isabs(p):
+        return "absolute path"
+    if ".." in pathlib.PurePosixPath(p).parts:
+        return "path escapes work_root via '..'"
+    try:
+        # resolve() follows symlinks, so a symlinked path aimed outside work_root
+        # is caught here too.
+        target = (work_root / p).resolve()
+        if not target.is_relative_to(work_root.resolve()):
+            return "path resolves outside work_root"
+    except (OSError, ValueError) as e:
+        return f"path could not be resolved: {e}"
+    return None
+
+
+def cmd_repair_boundary(args) -> None:
+    """Revert a role's boundary violations, then report the remaining delta.
+
+    Never deletes on a `checkout` failure — only on a CONFIRMED absence from the
+    baseline tree (`cat-file -e`, prefix-aware). Treating any checkout failure as
+    licence to delete is what caused 7.5.2/7.5.3; a `checkout` can fail for
+    reasons that have nothing to do with the path being new.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    work_root = _run_work_root(run_dir)
+    state = load_state(run_dir)
+    cfg = load_json(run_dir / "config.snapshot.json")
+    test_paths = cfg.get("llm", {}).get("test_implementor", {}).get("test_paths", [])
+    if not test_paths:
+        die("llm.test_implementor.test_paths is empty — cannot enforce the role boundary.")
+
+    if not getattr(args, "changed_file", None) and not args.changed:
+        args.changed_file = str(get_iter_path(run_dir, state) / "changed-paths.txt")
+    changed_raw, changed_warnings = _resolve_changed_paths(args)
+    changed = [c for c in changed_raw if c.strip()]
+    ok, reason, violating, message = _boundary_verdict(test_paths, changed, args.role)
+
+    base = {"ok": True, "role": args.role, "reason": reason, "violating": violating,
+            "reverted": [], "removed": [], "failed": [], "mode": None,
+            "remaining": changed, "warnings": changed_warnings, "message": message}
+
+    if ok:
+        base["message"] = "No boundary violation — nothing to repair."
+        emit(base)
+        return
+
+    if reason == "no_match":
+        # `violating` here is EVERY changed path, not a violation set: the role
+        # produced files and none matched test_paths. Reverting would delete the
+        # test author's entire output over a config typo.
+        base.update({"ok": False, "message":
+                     message + " repair-boundary refuses to revert on this reason — nothing was "
+                               "changed on disk."})
+        emit(base)
+        return
+
+    if not _is_git_repo(work_root):
+        base.update({"ok": False, "reason": "not_a_git_repo",
+                     "message": "work_root is not a git repository — cannot revert."})
+        emit(base)
+        return
+
+    unsafe = [{"path": p, "error": err} for p in violating
+              for err in [_containment_error(work_root, p)] if err]
+    if unsafe:
+        base.update({"ok": False, "reason": "unsafe_path", "failed": unsafe,
+                     "message": "Refusing to repair: one or more violating paths are not safely "
+                                "inside work_root. Nothing was changed on disk."})
+        emit(base)
+        return
+
+    info = _read_baseline(run_dir, work_root)
+    prefix = _git_prefix(work_root)
+    mode = "tree" if info["valid"] else "index"
+    reverted, removed, failed = [], [], []
+
+    for p in violating:
+        if mode == "tree":
+            # Repository-root-relative for the tree lookup; pathspec (prefix-aware)
+            # for the checkout. See this section's header comment.
+            exists = _git(work_root, "cat-file", "-e", f"{info['tree']}:{prefix}{p}").returncode == 0
+            if exists:
+                co = _git(work_root, "checkout", info["tree"], "--", p)
+                if co.returncode == 0:
+                    reverted.append(p)
+                else:
+                    failed.append({"path": p, "error": (co.stderr or co.stdout).strip()})
+            else:
+                _git(work_root, "rm", "-q", "-f", "--cached", "--", p)
+                try:
+                    (work_root / p).unlink(missing_ok=True)
+                    removed.append(p)
+                except OSError as e:
+                    failed.append({"path": p, "error": str(e)})
+        else:
+            # No usable baseline: index-relative revert only. This form can only
+            # ever no-op, never delete an unrelated file.
+            co = _git(work_root, "checkout", "--", p)
+            if co.returncode == 0:
+                reverted.append(p)
+            else:
+                try:
+                    if (work_root / p).exists():
+                        (work_root / p).unlink()
+                        removed.append(p)
+                except OSError as e:
+                    failed.append({"path": p, "error": str(e)})
+
+    remaining, _ = _compute_delta(work_root, info["tree"] if info["valid"] else None)
+    base.update({"ok": len(failed) == 0, "mode": mode, "reverted": reverted,
+                 "removed": removed, "failed": failed, "remaining": remaining,
+                 "message": message})
+    emit(base)
+
+
+def cmd_prepare_review_diff(args) -> None:
+    """Write the change diff the reviewer reads, leaving the index as it was.
+
+    A plain `git diff HEAD` omits untracked files and the reviewer has no Bash —
+    it sees only this diff — so new files are surfaced with a per-path `add -N`
+    (per path, because a single `add -N` with several paths aborts wholesale if
+    any manifest entry is stale, silently omitting ALL new files).
+
+    The undo is a real index restore, not `git reset`: `git reset -- <path>`
+    resets that entry to HEAD, which DESTROYS content the user had staged
+    themselves, and the no-manifest fallback's bare `git reset` destroys the
+    whole index. Pre-existing entries for the touched paths are captured with
+    `ls-files -s` and restored via `update-index --index-info`; paths that had no
+    entry (ours) are force-removed. Best-effort, not a guarantee: a SIGKILL
+    between the `add -N` and the restore still leaves the marks behind.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    work_root = _run_work_root(run_dir)
+
+    out = args.out
+    if not out:
+        # The echoed changes_diff, not a path re-derived from the iteration
+        # counters — those only coincide while the run sits in `review`.
+        la = run_dir / "last-advance.json"
+        if la.exists():
+            out = load_json(la).get("changes_diff")
+    if not out:
+        die("Could not determine the review diff path: no --out given and "
+            f"{run_dir / 'last-advance.json'} has no changes_diff.")
+    out_path = pathlib.Path(out)
+
+    if not _is_git_repo(work_root):
+        die(f"work_root is not a git repository: {work_root}")
+
+    manifest = _manifest_lines(run_dir)
+    has_head = _git(work_root, "rev-parse", "--verify", "-q", "HEAD").returncode == 0
+
+    if manifest:
+        targets = list(dict.fromkeys(manifest))
+    else:
+        # Fallback: surface every untracked file explicitly instead of `add -N .`,
+        # so the restore below knows exactly which entries are ours to remove.
+        _, targets = _git_z(work_root, "ls-files", "--others", "--exclude-standard", "-z")
+
+    # Capture the pre-existing index entries for exactly the paths we will touch.
+    #
+    # THREE namespaces meet here, and they are not the same (verified against
+    # real git): `ls-files -s` prints work_root-relative paths, but the
+    # `update-index --index-info` STREAM is read as repository-root-relative,
+    # while `update-index --force-remove`'s pathspec is work_root-relative like
+    # every other pathspec. Capturing with --full-name puts the stream in the
+    # namespace it is actually parsed in; stripping the prefix back off gives the
+    # pathspec namespace for the had_entry bookkeeping. Getting this wrong writes
+    # a bogus entry at the repo root and leaves the real one untouched — i.e. it
+    # corrupts the index rather than restoring it, whenever work_root is a
+    # subdirectory.
+    prefix = _git_prefix(work_root)
+    pre_entries, had_entry = [], set()
+    if targets:
+        r = _git(work_root, "ls-files", "-s", "-z", "--full-name", "--", *targets)
+        if r.returncode == 0:
+            for rec in r.stdout.split("\0"):
+                if not rec:
+                    continue
+                _, _, full_path = rec.partition("\t")
+                if full_path:
+                    pre_entries.append(rec)
+                    rel = full_path[len(prefix):] if prefix and full_path.startswith(prefix) \
+                        else full_path
+                    had_entry.add(rel)
+
+    stale_paths, added = [], []
+    index_restored = True
+    try:
+        for p in targets:
+            r = _git(work_root, "add", "-N", "--", p)
+            if r.returncode != 0:
+                stale_paths.append({"path": p, "error": (r.stderr or r.stdout).strip()})
+            else:
+                added.append(p)
+        if manifest:
+            # Scope to the manifest; on a repo with no HEAD there is nothing to
+            # diff against, so compare the worktree instead (intent-to-add entries
+            # are invisible to `diff --cached`).
+            d = _git(work_root, "diff", "HEAD", "--", *targets) if has_head \
+                else _git(work_root, "diff", "--", *targets)
+        else:
+            d = _git(work_root, "diff", "HEAD") if has_head else _git(work_root, "diff")
+        _write_text_atomic(out_path, d.stdout)
+        diff_rc = d.returncode
+    finally:
+        restore_lines = [rec for rec in pre_entries]
+        remove_paths = [p for p in added if p not in had_entry]
+        if restore_lines:
+            proc = subprocess.run(
+                ["git", "-C", str(work_root), "update-index", "-z", "--index-info"],
+                input="\0".join(restore_lines) + "\0", capture_output=True, text=True)
+            if proc.returncode != 0:
+                index_restored = False
+        for p in remove_paths:
+            if _git(work_root, "update-index", "--force-remove", "--", p).returncode != 0:
+                index_restored = False
+
+    emit({"ok": diff_rc == 0, "diff_path": str(out_path),
+          "bytes": out_path.stat().st_size if out_path.exists() else 0,
+          "paths": len(targets), "stale_paths": stale_paths,
+          "index_restored": index_restored, "has_head": has_head,
+          "fallback_used": not manifest})
 
 
 # ---------------------------------------------------------------------------
@@ -3318,6 +3854,10 @@ DRIVER CLI
   validate-result  Check a test/review/implementor/test_implementor/plan_review result file
   check-boundary   (TDD) verify a role only touched files it is allowed to   [--changed-file <path>]
   record-changes   Accumulate pipeline-produced files into changed-manifest.txt   [--changed-file <path>]
+  snapshot-baseline   Stage + snapshot the authoring baseline as a tree object   [--force]
+  collect-delta       Compute this turn's delta into a file   [--out <path>] [--subtract-manifest]
+  repair-boundary     (TDD) revert a role's boundary violations (refuses on no_match)
+  prepare-review-diff Write the reviewer's change diff, restoring the index afterwards   [--out <path>]
   run-stage        Execute a role via its configured runner (bash), or hand off (main-session/subagent)
   finalize-stage   Normalize + schema-validate a json result the SKILL got from a main-session/subagent runner
   review-plan      Standalone: run plan_reviewer against a plan.md (--plan-review; not a pipeline stage)
@@ -3438,6 +3978,30 @@ def main() -> None:
     p_rc.add_argument("--changed", nargs="*", default=[])
     p_rc.add_argument("--changed-file", dest="changed_file", default=None)
 
+    p_sb = sub.add_parser("snapshot-baseline")
+    p_sb.add_argument("--run", required=True)
+    p_sb.add_argument("--force", action="store_true",
+                      help="re-snapshot even if a baseline for this state/iteration exists "
+                           "(states/resume.md, after it has recovered the interrupted delta)")
+
+    p_cd = sub.add_parser("collect-delta")
+    p_cd.add_argument("--run", required=True)
+    p_cd.add_argument("--out", default=None,
+                      help="where to write the delta (default: <iter_dir>/changed-paths.txt)")
+    p_cd.add_argument("--subtract-manifest", dest="subtract_manifest", action="store_true",
+                      help="drop paths already in changed-manifest.txt (states/resume.md)")
+
+    p_rb = sub.add_parser("repair-boundary")
+    p_rb.add_argument("--run", required=True)
+    p_rb.add_argument("--role", required=True, choices=["test_implementation", "implementation"])
+    p_rb.add_argument("--changed", nargs="*", default=[])
+    p_rb.add_argument("--changed-file", dest="changed_file", default=None)
+
+    p_prd = sub.add_parser("prepare-review-diff")
+    p_prd.add_argument("--run", required=True)
+    p_prd.add_argument("--out", default=None,
+                       help="where to write the diff (default: the echoed changes_diff)")
+
     p_rs = sub.add_parser("run-stage")
     p_rs.add_argument("--run", required=True)
     p_rs.add_argument("--role", required=True,
@@ -3481,6 +4045,10 @@ def main() -> None:
         "validate-result":  cmd_validate_result,
         "check-boundary":   cmd_check_boundary,
         "record-changes":   cmd_record_changes,
+        "snapshot-baseline": cmd_snapshot_baseline,
+        "collect-delta":    cmd_collect_delta,
+        "repair-boundary":  cmd_repair_boundary,
+        "prepare-review-diff": cmd_prepare_review_diff,
         "run-stage":        cmd_run_stage,
         "finalize-stage":   cmd_finalize_stage,
         "review-plan":      cmd_review_plan,
