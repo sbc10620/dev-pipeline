@@ -4,110 +4,40 @@
 
 **Completing [Step 1] (the commit) is not the end of this state** — continue through [Step 6] (or the applicable skip conditions in between) before telling the user the run is finished; the checklist below lists everything that must be true first.
 
-- [Step 1] **Commit** (if in a git repository). The advance that landed here echoed `tdd_mode`, `run_self_evolution`, `work_root`, `worktree_branch`, and `worktree_base_ref` — use them; do not read `config.snapshot.json`. **Run every command below against `work_root`, not `project_root`** — identical under a normal run, but `work_root` is the isolated worktree checkout under `--worktree` (see `states/init.md`); this commit lands on the worktree's own branch there, not on `project_root`'s checkout — [Step 2] is what brings it into `project_root`.
-  - Check: `git rev-parse --git-dir 2>/dev/null`.
-  - **Manifest-based staging** (commit only files the pipeline produced, so untracked junk — cscope/ctags/build caches — never gets committed). The manifest is `<run_dir>/changed-manifest.txt`, written by `record-changes` during the authoring states.
-    - **If the manifest exists:**
-      ```bash
-      # 1. Clear the index (drops the baseline `git add -A` junk staged during the run).
-      if git -C <work_root> rev-parse --verify -q HEAD >/dev/null; then
-        git -C <work_root> reset -q
-      else
-        # Fresh repo, no HEAD. Scoped to work_root; if work_root is a strict
-        # subdir of a larger repo, files the baseline staged OUTSIDE work_root
-        # stay staged — a narrow no-HEAD+subdir edge. The clean-tree precondition
-        # (Step 0) makes this a non-issue in practice.
-        git -C <work_root> rm -r --cached -q -- . 2>/dev/null || true
-      fi
-      # 2. Stage ONLY manifest paths. `add -A` also stages deletions — but a path
-      #    that was created and later reverted DOES still fail here (`add -A`
-      #    returns exit 128, "pathspec did not match any files"; it is a genuine
-      #    failure, not a graceful no-op — verified directly, this repo's prior
-      #    comment claiming otherwise was wrong). That is a normal, benign outcome
-      #    across a multi-iteration run, so it must NOT be treated as fatal — but
-      #    it also must never be swallowed silently again (a real incident: a
-      #    corrupted manifest line failed exactly this way and the run reported
-      #    success with no commit at all — see CHANGELOG 7.4.0). Capture every
-      #    failure's real error text instead of discarding it, and print it as
-      #    part of THIS command's own output (a shell variable does not survive
-      #    into a later, separate command — this block must show it itself, or
-      #    it is exactly as silent as the bug it replaces). The accumulator uses
-      #    a real embedded newline, not `$'\n'` — that syntax is a bash/zsh-only
-      #    ANSI-C-quoting extension and silently produces the 4 literal
-      #    characters `$`, `\`, `n` (not a newline) under a POSIX `/bin/sh` like
-      #    dash, verified directly:
-      failures=""
-      while IFS= read -r p; do [ -n "$p" ] || continue
-        err=$(git -C <work_root> add -A -- "$p" 2>&1) || failures="${failures}${p}: ${err}
-"
-      done < <run_dir>/changed-manifest.txt
-      [ -z "$failures" ] || printf '%s' "$failures"
-      # 3. Defensive excludes (plan.md / .dev-pipeline must never be committed;
-      #    the contract lives under .dev-pipeline so it is covered by that path).
-      git -C <work_root> reset -q HEAD -- <plan_path> 2>/dev/null || true
-      git -C <work_root> check-ignore -q .dev-pipeline || \
-        git -C <work_root> reset -q HEAD -- <work_root>/.dev-pipeline 2>/dev/null || true
-      ```
-      **If this command's own output includes staging failures** (printed above, in `path: git error text` lines — that output IS the signal, do not try to re-derive it from a separate step), relay every one to the user in full. For each failed path that contains embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug (see CHANGELOG 7.4.0); a path with no embedded whitespace gets no such speculative note, since it's most likely just a normal reverted file. **Never auto-stop the run over this** — a normal multi-iteration run legitimately reverts files, and every such revert produces one of these lines, so treat it as informational, not an error condition on its own.
-    - **If the manifest does NOT exist** (e.g. a run started by an older driver before `record-changes`): fall back to the legacy `git add -A` flow and **warn the user**: "No change manifest found — committing with `git add -A`, so untracked files are NOT filtered. Review the staged set before this commits."
-      ```bash
-      git -C <work_root> add -A
-      git -C <work_root> reset HEAD -- <plan_path>
-      git -C <work_root> check-ignore -q .dev-pipeline || git -C <work_root> reset HEAD -- <work_root>/.dev-pipeline
-      ```
-  - **Commit only if something is staged**, with a one-line summary and a Co-Authored-By footer naming the model executing this skill. Substitute **only** `<orchestrator model>` with your own model name (the LLM running this skill); `<noreply@dev-pipeline.local>` is a literal git-trailer email — leave it as-is. If you cannot determine your model name, use `dev-pipeline orchestrator`. The same command also prints an explicit marker when the manifest was non-empty but nothing ended up staged — **do not try to reconstruct this condition from English description; run this exact check**, since `git diff --cached --quiet`'s result is otherwise consumed by the `||` and lost:
-    ```bash
-    git -C <work_root> diff --cached --quiet; nothing_staged=$?
-    git -C <work_root> diff --cached --quiet || git -C <work_root> commit -m "<summary>
+- [Step 1] **Commit.** The advance that landed here echoed `tdd_mode`, `run_self_evolution`, `work_root`, `worktree_branch`, and `worktree_base_ref` — use them; do not read `config.snapshot.json`. The driver commits against `work_root` (the worktree's own branch under `--worktree`; [Step 2] is what brings it into `project_root`), staging **only** the files the pipeline produced so untracked junk — cscope/ctags/build caches — never gets committed. Give it a one-line summary and a Co-Authored-By value naming **your own model** (the LLM running this skill); if you cannot determine it, use `dev-pipeline orchestrator`. `<noreply@dev-pipeline.local>` is a literal git-trailer email — leave it as-is:
+  ```bash
+  python3 <driver_path> commit-manifest --run <run_dir> --message "<summary>" --co-author "<orchestrator model> <noreply@dev-pipeline.local>"
+  ```
+  It commits through a **temporary index**, so anything the user had staged themselves is left alone, and it restores the index the authoring stages staged into. Do NOT push. (In TDD, the authored tests are part of the implementation and are committed normally.) Read the JSON:
+  - `git: false` → not a git repository. Tell the user the commit was skipped and **continue to [Step 3]** — the rest of this state still applies.
+  - `commit` → the new commit SHA; `staged` lists what went in.
+  - `failed` → paths that could not be staged, each with git's own error text. **Relay every one in full.** This is normal and NOT fatal on its own: a multi-iteration run legitimately reverts files it created, and each such path fails here. For a path whose error says `refused:`, the driver rejected it as unsafe (it escaped `work_root`) — that one is worth a closer look. For a path containing embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug (CHANGELOG 7.4.0).
+  - `all_paths_failed: true` → **no commit was made**; every manifest path failed to stage. Tell the user plainly: "If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report the run as a silent no-op.
+  - `preexisting_staged` (non-empty) → **warn the user**: they had staged their own changes to these paths and the pipeline has now committed its own version, so their staged content is gone. List the paths.
+  - `index_restored: false` → tell the user the index may not have been fully restored.
 
-    Co-Authored-By: <orchestrator model> <noreply@dev-pipeline.local>"
-    if [ "$nothing_staged" = "0" ] && [ -s <run_dir>/changed-manifest.txt ]; then
-      echo "ALL-MANIFEST-PATHS-FAILED-TO-STAGE"
-    fi
-    ```
-    Do NOT push. (In TDD, the authored tests are part of the implementation and are committed normally.)
-    - **If this command's own output includes `ALL-MANIFEST-PATHS-FAILED-TO-STAGE`**: this is exactly the case the failure lines from step 2 above should already have made visible — make sure the user has explicitly seen those, and tell them plainly: "No commit was made — every path in `changed-manifest.txt` failed to stage. If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report this run as a silent no-op.
-  - If not a git repo: inform the user that commit was skipped.
+- [Step 2] **Rebase and merge the worktree branch, then clean up** — only if the echoed `worktree_branch` is set (this run used `--worktree`). Skip this entire step for a normal run. `project_root` is the user's **real checkout**, so the driver verifies both checkouts are ready before touching anything, stops at the first failure, and never leaves `project_root` mid-merge:
+  ```bash
+  python3 <driver_path> finalize-worktree --run <run_dir>
+  ```
+  It checks `project_root` is back on `worktree_base_ref` and clean of tracked changes, checks `work_root` is on `worktree_branch` and clean, drops untracked leftovers there, rebases onto the base's live tip, and fast-forwards `project_root` onto the result — producing linear history with no merge commit. **Every path it reports (`dirty_paths`, `conflicting_files`) is repository-root-relative**, unlike the `work_root`-relative paths elsewhere in a run; pass them to the user as-is. Route on `reason`:
+  - `ok: true`, `reason: null` → merged. Proceed to the cleanup below.
+  - `ok: true`, `reason: "already_merged"` → `project_root` was already at the branch tip (e.g. the user merged by hand). Nothing was merged now; still proceed to cleanup.
+  - `project_root_wrong_branch` / `project_root_dirty` → tell the user: "This run's worktree branch (`<worktree_branch>`) is ready to merge, but `<project_root>` is not on `<worktree_base_ref>` or has uncommitted tracked changes. Switch back to `<worktree_base_ref>`, make sure it's clean, then re-run this step (or finish manually: `git -C <work_root> rebase <worktree_base_ref>`, then `git -C <project_root> merge --ff-only <worktree_branch>`, then `python3 <driver_path> cleanup-worktree --run <run_dir>`)." Nothing was touched. (A worktree created from a detached HEAD the user can no longer reproduce is expected to need this manual path — there is no branch identity to verify a return to.)
+  - `rebase_in_progress` → a rebase is **already** stopped mid-conflict in `work_root`, from an earlier attempt. Show `conflicting_files` and give the user the two paths below. **Do not tell them to commit or discard** — they are mid-resolution.
+  - `rebase_conflict` → the rebase this call started hit a conflict and stopped. Show `conflicting_files`. **Do not run `git rebase --abort` yourself** — the user may already be resolving it, and discarding that silently would be worse than leaving it. Give two distinct paths, each with its own next action (do not conflate them into one generic "then re-run"):
+    - **Resolve and `git -C <work_root> rebase --continue`** — once the rebase reports done, re-run this step (it re-checks everything and proceeds to the merge), or finish manually: `git -C <project_root> merge --ff-only <worktree_branch>`, then `python3 <driver_path> cleanup-worktree --run <run_dir>`.
+    - **Abort with `git -C <work_root> rebase --abort`** — recoverable: restores the pre-rebase branch, nothing is lost. This alone does **not** resolve the conflict — re-running this step will hit it again. Only re-run once something has actually changed the outcome.
+  - `rebase_failed` → the rebase failed for a reason that is **not** a conflict (`conflicting_files` is empty). Relay `message` verbatim; this is not something to retry blindly.
+  - `ff_failed` → the fast-forward was refused. `message` says which of the two causes applies: `project_root`'s branch moved again (a race — re-running this step is the correct recovery), or an untracked file in `project_root` collides with a path the rebased commits add (re-running alone will loop — the user must move/remove/commit it first).
+  - `work_root_wrong_head` / `work_root_dirty` → a precondition failure in the worktree, **not** a rebase conflict. Show the offending paths and ask the user to commit or discard them in `work_root` (or investigate why HEAD moved) before re-running.
 
-- [Step 2] **Rebase and merge the worktree branch, then clean up** — only if the echoed `worktree_branch` is set (this run used `--worktree`). Skip this entire step for a normal run. `project_root` is the user's **real checkout** here, so this never touches it without verifying first — a bad rebase/merge attempt would leave the one thing `--worktree` exists to protect in a conflicted state.
-  - **Precondition check (mandatory, before attempting anything):**
-    ```bash
-    git -C <project_root> symbolic-ref --short -q HEAD   # empty/failure if detached
-    git -C <project_root> status --porcelain --untracked-files=no
-    ```
-    - **Branch check** — the first command's output must equal the echoed `worktree_base_ref`. **If it fails or prints nothing** (`project_root` is on a different branch, or detached), the run may still be recoverable if `worktree_base_ref` is itself a commit SHA (i.e. the worktree was created from a detached HEAD, not a branch — `driver init --worktree` records a SHA in that case): fall back to comparing `git -C <project_root> rev-parse HEAD` against `worktree_base_ref` instead. If neither matches, the branch check fails.
-    - **Clean-tree check** — the second command's output must be empty. **Deliberately `--untracked-files=no`**: an untracked `plan.md` may still sit in `project_root` under `--plan <path>` (a user-supplied plan can live anywhere in the tracked tree, and is never committed — Global Rule 4) — `--request`-generated plans no longer hit this at all, since they're gitignored under `.dev-pipeline/plans/` by default (`states/planning.md`) — and would otherwise fail this check on every such worktree run; only *tracked* changes (modified/staged) indicate the checkout isn't safe to merge into. (Git's own fast-forward merge still refuses on its own if an untracked file would be clobbered, so this doesn't weaken the actual safety net — see the fast-forward merge step below.)
-    - **If either check fails, do NOT attempt the rebase.** Tell the user: "This run's worktree branch (`<worktree_branch>`) is ready to merge, but `<project_root>` is not on `<worktree_base_ref>` or has uncommitted tracked changes. Switch back to `<worktree_base_ref>`, make sure it's clean, then re-run this step (or finish manually: `git -C <work_root> rebase <worktree_base_ref>`, then `git -C <project_root> merge --ff-only <worktree_branch>`, then `python3 <driver_path> cleanup-worktree --run <run_dir>`)." The worktree and branch are left exactly as they are — nothing is lost, nothing is retried automatically. (A worktree created from a detached HEAD that the user can no longer reproduce exactly is expected to require this manual path — there is no branch identity to verify a return to.)
-  - **Work_root readiness check** (only once the precondition above passed) — the rebase below runs IN `work_root`, so it also needs a clean tracked tree there; the check above says nothing about this (it only reads `project_root`). **Run these two checks FIRST, before touching anything** — do not run `clean -xdf` until both pass, since a check failure may be exactly the thing worth investigating (e.g. leftover untracked files from a still-unresolved manual step), and discarding that silently before the user sees it would repeat the same mistake this step's conflict-handling explicitly avoids elsewhere:
-    ```bash
-    git -C <work_root> symbolic-ref --short -q HEAD   # must equal <worktree_branch>
-    git -C <work_root> status --porcelain --untracked-files=no
-    ```
-    - **If the HEAD check doesn't match `<worktree_branch>`, or the status check is non-empty** (tracked, uncommitted changes — e.g. a test-stage side effect outside the manifest that [Step 1] didn't commit), **STOP — this is a precondition failure, not a rebase conflict** (do not follow the "Rebase" conflict-recovery instructions below for this). Do **not** run `clean -xdf`. Tell the user exactly that distinction, show the offending path(s), and ask them to commit or discard it in `work_root` (or investigate why HEAD moved) before re-running this step.
-    - **Only once both checks above pass**, drop untracked leftovers (e.g. test-stage caches) before rebasing:
-      ```bash
-      git -C <work_root> clean -xdf
-      ```
-  - **Rebase** (only once both precondition checks above passed) — replays the worktree branch's commits onto `worktree_base_ref`'s current tip, producing linear history with no merge commit. The worktree shares `project_root`'s underlying git object database, so this sees the branch's LIVE tip with no fetch needed, correctly picking up any commits `project_root` gained since the worktree was created (for a branch `worktree_base_ref`; a detached-HEAD SHA `worktree_base_ref` is frozen by definition, and the precondition above already requires `project_root` to still be at that exact SHA, so this is consistent either way):
-    ```bash
-    git -C <work_root> rebase <worktree_base_ref>
-    ```
-    - **Success** → proceed to the fast-forward merge below.
-    - **Conflict/failure** → **STOP**. Do not run `git rebase --abort` yourself — the user may already be resolving it, and discarding that silently would be worse than leaving it. Show the conflicting files (`git -C <work_root> diff --name-only --diff-filter=U`) and give the user two distinct paths, each with its own next action (do not conflate them into one generic "then re-run"):
-      - **Resolve and `git -C <work_root> rebase --continue`** — once the rebase itself reports done, re-run this step (it will re-check both preconditions and proceed to the fast-forward merge), or finish manually: `git -C <project_root> merge --ff-only <worktree_branch>`, then `python3 <driver_path> cleanup-worktree --run <run_dir>`.
-      - **Abort with `git -C <work_root> rebase --abort`** — recoverable: this restores the pre-rebase branch, nothing is lost, though the worktree sits mid-rebase until then, not simply untouched. This alone does **not** resolve the conflict — merely re-running this step will hit the same conflict again. Only re-run once the user has actually done something to change the outcome (fixed the offending commit(s) on the branch, or `worktree_base_ref` has since moved).
-      The worktree and branch are preserved either way.
-  - **Fast-forward merge** (only immediately after a successful rebase above) — the rebase just replayed the branch directly onto `project_root`'s current tip, so this is normally a pure fast-forward, never a 3-way merge:
-    ```bash
-    git -C <project_root> merge --ff-only <worktree_branch>
-    ```
-    - **Success** → proceed to cleanup below.
-    - **Failure** → **STOP** and report; do not force anything. Two known causes, both safe (neither moves `project_root`'s HEAD): (a) a race — `project_root`'s branch moved again in the narrow window between the two commands, or (b) an **ignore-not-covered untracked file in `project_root`** collides with a path the rebased commits add (`"untracked working tree files would be overwritten"` — git's own protection, not a bug). For (a), re-running this step (which re-checks both preconditions and re-rebases onto the new tip) is the correct recovery. For (b), re-running alone will loop — tell the user which path(s) collided (from the error output) and ask them to move/remove/commit it in `project_root` first.
-  - **Cleanup** (only immediately after a successful fast-forward merge above):
+  The worktree and branch are preserved on every failure above — nothing is lost, nothing is retried automatically.
+  - **Cleanup** (only after `ok: true`):
     ```bash
     python3 <driver_path> cleanup-worktree --run <run_dir>
     ```
-    Report `worktree_removed` / `branch_removed` from the JSON to the user. `branch_removed: false` should not happen right after a successful fast-forward merge (the branch is then fully merged into `project_root`'s HEAD, so the safe delete `-d` succeeds) — if it does, relay the `branch_error` and leave it for the user to inspect rather than forcing a delete yourself.
+    Report `worktree_removed` / `branch_removed` to the user. `branch_removed: false` should not happen right after a successful merge — if it does, relay `branch_error` and leave it for the user rather than forcing a delete.
 
 - [Step 3] **Update the project's agent memory doc** (`AGENTS.md`, the open standard read by Codex/Cline/Cursor/…; some hosts use `CLAUDE.md`, often a symlink to it — update whichever the project has) — only if there is genuinely new context worth adding. Be conservative.
 
@@ -150,25 +80,18 @@
   - If your host provides a dedicated advisory/code-review capability, consult it first; otherwise apply only clearly necessary changes.
   - Edit only the **canonical** `.agents/` tree, and **resolve every path against `project_root`, not your current directory** (your cwd may be a subdirectory) — this is independent of `work_root`/`--worktree`: the skill/agent prose always lives in and is committed from `project_root`, never the worktree. These are the sole files self-evolution may touch: `<project_root>/.agents/skills/dev-pipeline/agents/dp-planner.md`, `<project_root>/.agents/skills/dev-pipeline/agents/dp-implementor.md`, `<project_root>/.agents/skills/dev-pipeline/agents/dp-test-implementor.md`, `<project_root>/.agents/skills/dev-pipeline/agents/dp-tester.md`, `<project_root>/.agents/skills/dev-pipeline/agents/dp-reviewer.md`, `<project_root>/.agents/skills/dev-pipeline/SKILL.md`, and `<project_root>/.agents/skills/dev-pipeline/states/*.md`.
   - Notify the user that source-repo files are NOT updated.
-  - **If any changed, commit them** (git repo). First re-sync the whole `.agents/` skill into the `.claude/` copy Claude Code loads from (a delete-then-recopy of the whole tree, so the two never partially diverge — do NOT mirror file-by-file, which risks the host silently loading stale prose), then stage both trees. Run these commands **verbatim, substituting `<project_root>` with the run's real project-root path** (keep the quotes):
+  - **If any changed, commit them.** The driver re-syncs the whole `.agents/` skill into the `.claude/` copy Claude Code loads from (replacing the tree wholesale, so the two never partially diverge — file-by-file mirroring risks the host silently loading stale prose) and commits both trees:
     ```bash
-    if [ -d "<project_root>/.claude/skills/dev-pipeline" ]; then
-      rm -rf "<project_root>/.claude/skills/dev-pipeline" && \
-        cp -R "<project_root>/.agents/skills/dev-pipeline" "<project_root>/.claude/skills/dev-pipeline"
-    fi
-    git -C "<project_root>" add .agents/skills/dev-pipeline
-    [ -d "<project_root>/.claude/skills/dev-pipeline" ] && git -C "<project_root>" add .claude/skills/dev-pipeline
-    git -C "<project_root>" diff --cached --quiet || \
-      git -C "<project_root>" commit -m "dev-pipeline self-evolution: <one-line summary>"
+    python3 <driver_path> sync-skill-mirror --project <project_root> --commit "dev-pipeline self-evolution: <one-line summary>"
     ```
-    (Codex/Cursor/etc. read `.agents/` directly, so they need no mirror.) Do NOT push. Skip if nothing changed.
+    Codex/Cursor/etc. read `.agents/` directly, so they need no mirror; the mirror is refreshed **only where one already exists** (a project with no `.claude/` is left alone — `reason: "no_mirror"`). Do NOT push. Skip this whole bullet if nothing changed. Read the JSON: `committed` says whether a commit was made, `mirrored` whether the copy was refreshed; `reason: "source_missing"` means the canonical tree is gone — report it, the existing mirror was left untouched.
 
 - [Step 6] **Next-step recommendations** — suggest 2–3 concrete next actions for the user.
 
 **Checklist:**
-- [ ] Commit done against `work_root` (or skipped with notification); plan.md/.dev-pipeline (incl. contract.md) NOT committed
-- [ ] Any manifest staging failures were surfaced to the user (never silently swallowed) — including the explicit "no commit made, every path failed" case when it occurred
-- [ ] (worktree run) both preconditions (`project_root` AND `work_root`) checked before any rebase attempt; rebase + fast-forward merge succeeded and `cleanup-worktree` ran, **or** the run stopped with the worktree/branch preserved and clear manual instructions given (including which of the three failure classes — precondition / rebase conflict / fast-forward failure — applied)
+- [ ] `commit-manifest` called (or `git: false` reported and the state continued anyway)
+- [ ] Every `failed` path relayed in full, `all_paths_failed` reported as "no commit was made", and any `preexisting_staged` / `index_restored: false` warned about — never silently swallowed
+- [ ] (worktree run) `finalize-worktree` called and routed **by its `reason`**, not by reading git output yourself; on success `cleanup-worktree` ran, otherwise the worktree/branch were left preserved with the recovery path that matches that reason (and a `rebase_in_progress` was never answered with "commit or discard")
 - [ ] Retrospective output with the orchestrator model and a section per state that ran (TDD states included only when tdd_mode)
-- [ ] Self-evolution skipped or done conservatively (committed separately, against `project_root`, if any change)
+- [ ] Self-evolution skipped or done conservatively (mirror re-synced and committed separately via `sync-skill-mirror`, against `project_root`, if any change)
 - [ ] Next-step recommendations provided

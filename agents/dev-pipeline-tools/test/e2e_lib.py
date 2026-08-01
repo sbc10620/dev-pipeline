@@ -81,32 +81,17 @@ def _write_review_diff(driver_path, run_dir, changes_diff):
     return pathlib.Path(changes_diff).read_text(encoding="utf-8")
 
 
-def _done_commit(proj, run_dir, plan_path):
-    """done.md: manifest-scoped commit (stage only manifest paths; exclude plan.md
-    and .dev-pipeline). A path that fails to stage (pathspec matched nothing — a
-    normal create-then-revert across iterations, or a corrupted manifest line) is
-    recorded in `failures` rather than silently discarded (see CHANGELOG 7.4.0),
-    but never aborts the run — a manifest whose every path failed to stage simply
-    yields no commit (commit=None), same as a legitimately empty manifest;
-    `failures` is what lets a caller distinguish the two.
-    Returns (commit_sha_or_None, failures: list[(path, stderr)])."""
-    paths = _manifest_paths(run_dir)
-    if _git(proj, "rev-parse", "--verify", "-q", "HEAD").returncode == 0:
-        _git(proj, "reset", "-q")
-    else:
-        _git(proj, "rm", "-r", "--cached", "-q", "--", ".")   # fresh repo, no HEAD
-    failures = []
-    for p in paths:
-        r = _git(proj, "add", "-A", "--", p)
-        if r.returncode != 0:
-            failures.append((p, (r.stderr or r.stdout).strip()))
-    _git(proj, "reset", "-q", "HEAD", "--", str(plan_path))
-    _git(proj, "reset", "-q", "HEAD", "--", ".dev-pipeline")
-    if not _git(proj, "diff", "--cached", "--name-only").stdout.strip():
-        return None, failures
-    _git(proj, "-c", "user.email=e2e@dev-pipeline.local", "-c", "user.name=dp-e2e",
-         "commit", "-q", "-m", "dev-pipeline e2e run")
-    return _git(proj, "rev-parse", "HEAD").stdout.strip(), failures
+def _done_commit(driver_path, run_dir):
+    """states/done.md Step 1, now a single driver call (7.10.0). The manifest-scoped
+    staging / plan.md + .dev-pipeline exclusion / index handling this used to
+    reimplement lives in `driver commit-manifest`, so the harness drives the same
+    code the orchestrator does. Returns (commit_sha_or_None, failures)."""
+    proc, j = _driver(driver_path, "commit-manifest", "--run", run_dir,
+                      "--message", "dev-pipeline e2e run",
+                      "--co-author", "dp-e2e <noreply@dev-pipeline.local>")
+    if proc.returncode != 0 or not j or not j.get("ok"):
+        raise PipelineError(f"commit-manifest failed: {proc.stdout}\n{proc.stderr}")
+    return j.get("commit"), [(f["path"], f["error"]) for f in j.get("failed", [])]
 
 
 def _run_stage(driver_path, run_dir, role, iter_dir):
@@ -223,7 +208,7 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
     else:
         raise PipelineError(f"exceeded {max_steps} steps without terminating (trace={trace})")
 
-    commit, stage_failures = _done_commit(proj, run_dir, plan_path) if state == "done" else (None, [])
+    commit, stage_failures = _done_commit(driver_path, run_dir) if state == "done" else (None, [])
     _, st = _driver(driver_path, "status", "--run", run_dir)
     return {
         "final_state": state,

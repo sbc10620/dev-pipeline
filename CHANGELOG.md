@@ -9,6 +9,88 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.10.0] - 2026-08-01
+
+Finishes what 7.9.0 started: `states/done.md`'s git work moves into the driver too.
+**No `states/*.md` or `SKILL.md` bash block contains anything but a
+`python3 <driver_path> …` invocation any more** — the orchestrator no longer assembles
+git commands at all. Shell still appears in that prose in three deliberate forms, none
+executed by the orchestrator: recovery commands quoted *for the user*, a command named in
+order to forbid it (`git rebase --abort`), and explanatory mentions (`git status`, `git gc`).
+
+**Added.**
+- `driver commit-manifest --run <run_dir> --message <text> [--co-author <v>]` — commits
+  exactly the manifest's paths through a **temporary index** (`GIT_INDEX_FILE`), so the
+  user's own index is never staged into. Replaces ~45 lines of shell whose failure channel
+  was an `echo "ALL-MANIFEST-PATHS-FAILED-TO-STAGE"` the orchestrator had to find in its own
+  output; that is now the `all_paths_failed` field. Deliberately uses `git commit`, **not**
+  `commit-tree`: commit-tree skips pre-commit/commit-msg hooks, ignores `commit.gpgsign`,
+  requires an explicit identity and leaves an empty reflog subject. This pipeline commits
+  LLM-authored code derived from untrusted input — silently bypassing a project's own commit
+  gate is not acceptable. Falls back to a pipeline identity when the repository has none.
+- `driver finalize-worktree --run <run_dir>` — rebases a `--worktree` run's branch onto its
+  base and fast-forwards it back. Performs and **classifies**; `states/done.md` decides what a
+  failure means from the returned `reason`. This reverses `cleanup-worktree`'s documented
+  "merging back is NOT deterministic, it is the SKILL's job": that conflated *performing* the
+  merge (a fixed command sequence) with *deciding what a failure means* (the judgment, which
+  stays in `done.md`).
+- `driver sync-skill-mirror --project <root> [--create] [--commit <msg>]` — re-syncs
+  `.agents/skills/dev-pipeline` into the `.claude/` copy. Removes the only `rm -rf` in the
+  skill, which the orchestrator previously assembled from prose with a substituted
+  `<project_root>` placeholder.
+- `driver find-project [--from <dir>]` — replaces `SKILL.md` Step 0's upward-walking shell loop.
+- `driver review-plan --consume-focus-file` — disposes of the `--focus-file` scratch once its
+  content is snapshotted, replacing `states/plan_review.md`'s instruction to delete it.
+- `snapshot-baseline` now captures the index as the user left it to
+  `<run_dir>/index-baseline.txt`, once per run, before its `git add -A`.
+
+**Fixed.**
+- **`done` destroyed anything the user had staged.** Its blanket `git reset -q` cleared the
+  index wholesale. It is now restored from the capture above instead. The reset was **not**
+  simply a bug, which is the trap here: it was also dropping the `git add -A` junk
+  `snapshot-baseline` stages at every authoring stage (a `test` stage's `.pytest_cache`,
+  `__pycache__`, build output). Removing it alone would have left those staged in the user's
+  index, to be swept into their next commit. The fix has to be symmetric — capture and
+  restore — because nothing can otherwise distinguish a user-staged entry from a
+  pipeline-staged one. A run created before 7.10.0 has no capture and keeps the old
+  clearing behaviour.
+- **A manifest path could escape `work_root` into the commit.** `add -A -- ../outside.txt`
+  stages outside the work root; the manifest is a path list an orchestrator may have edited
+  (7.4.0 is a real incident of a corrupted line). `commit-manifest` applies the same
+  containment check `repair-boundary` got in 7.9.0.
+- **The `plan.md` exclusion never fired.** `state.json` stores `plan_path` absolute while the
+  manifest is `work_root`-relative, so the comparison could not match — the guarantee was
+  vacuous. It is now resolved into the manifest's namespace (and correctly skipped under
+  `--worktree`, where the plan lives in a different tree entirely).
+- **A worktree left mid-rebase was misdiagnosed.** A conflicted rebase detaches HEAD and
+  leaves `UU` entries, so re-entry read as `work_root_wrong_head`/`work_root_dirty` — whose
+  advice is "commit or discard it", actively wrong for a user mid-resolution.
+  `rebase_in_progress` is probed before those checks.
+- **`finalize-worktree`'s dirty checks ignore run artifacts.** `.dev-pipeline/` is gitignored
+  only when `bootstrap-config`/`apply-config` wrote that entry; with a hand-written config the
+  worktree checkout itself (which lives under `project_root/.dev-pipeline/worktrees/`) made the
+  check fail permanently.
+- `ff_failed` is sub-classified with `git merge-base --is-ancestor` rather than by matching
+  git's stderr, which is version- and locale-dependent; a non-conflict rebase failure now
+  reports `rebase_failed` instead of a conflict with zero conflicting files; a `--ff-only`
+  that returns "Already up to date" reports `already_merged` rather than claiming a merge.
+
+**Changed.**
+- `states/done.md` Steps 1/2/5, `states/plan_review.md` Step 2/3 and `SKILL.md` Step 0 call the
+  new commands and interpret their JSON. `SKILL.md` no longer claims the orchestrator does the
+  git bookkeeping.
+- `e2e_lib.py`'s `_done_commit` — the last Python mirror of a state file's git choreography —
+  is deleted; the harness drives `commit-manifest`. `test_e2e.py`'s
+  `DoneCommitStageFailuresTestCase` moved to `test_driver.py` against the real command.
+- The `.claude/` mirror is swapped in by rename rather than delete-then-recopy, and is
+  refreshed **only where one already exists** (`--create` to establish it) — matching the
+  `if [ -d ... ]` guard the shell had, so a Codex/Cline-only project never gets a `.claude/`
+  tree materialised and committed.
+
+**Compatibility.** New subcommands only; no existing signature changed. A run created by 7.9.0
+and finished under 7.10.0 has no index capture and keeps the pre-7.10.0 index-clearing
+behaviour rather than silently leaving baseline junk staged.
+
 ## [7.9.0] - 2026-08-01
 
 The authoring/review git bookkeeping moves out of `states/*.md` prose and into `driver.py`.

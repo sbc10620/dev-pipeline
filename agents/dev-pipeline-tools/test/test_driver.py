@@ -4841,6 +4841,450 @@ class TestPrepareReviewDiff(GitBookkeepingTestCase):
         self.assertEqual(j["diff_path"], str(p.run_dir / "echoed.diff"))
 
 
+class TestCommitManifest(GitBookkeepingTestCase):
+
+    def _manifest(self, p, paths):
+        (p.run_dir / "changed-manifest.txt").write_text(
+            "".join(f"{x}\n" for x in paths), encoding="utf-8")
+
+    def commit(self, p, message="pipeline run", *extra):
+        r = run_driver("commit-manifest", "--run", str(p.run_dir),
+                       "--message", message, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def _committed(self, p):
+        return sorted(self.g(p, "show", "--name-only", "--format=", "HEAD").stdout.split())
+
+    def test_commits_only_manifest_paths(self):
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        (p.project / "src" / "junk.log").write_text("noise\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertTrue(j["ok"], j)
+        self.assertIsNotNone(j["commit"])
+        self.assertEqual(self._committed(p), ["sub/src/a.py"])
+
+    def test_commits_deletions(self):
+        p = self.started_git(files={"src/gone.py": "bye\n"})
+        (p.project / "src" / "gone.py").unlink()
+        self._manifest(p, ["src/gone.py"])
+        j = self.commit(p)
+        self.assertIsNotNone(j["commit"])
+        self.assertEqual(self.g(p, "ls-files", "--", "src/gone.py").stdout.strip(), "")
+
+    def test_partial_failure_still_commits_the_real_paths(self):
+        # A create-then-revert-shaped path alongside a real one: the real file
+        # must still commit and the bogus one must appear in `failed` with git's
+        # own error text — never silently dropped (CHANGELOG 7.4.0).
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "real.py").write_text("r\n", encoding="utf-8")
+        self._manifest(p, ["src/real.py", "src/never_existed.py"])
+        j = self.commit(p)
+        self.assertIsNotNone(j["commit"])
+        self.assertEqual(self._committed(p), ["sub/src/real.py"])
+        self.assertEqual([f["path"] for f in j["failed"]], ["src/never_existed.py"])
+        self.assertTrue(j["failed"][0]["error"])
+        self.assertFalse(j["all_paths_failed"])
+
+    def test_all_paths_failing_yields_no_commit_but_reports_them(self):
+        # The exact shape of the reported incident: every manifest path fails to
+        # stage. Must be distinguishable from a legitimately empty manifest.
+        p = self.started_git()
+        before = self.g(p, "rev-parse", "HEAD").stdout.strip()
+        self._manifest(p, ["nope_a.py", "nope_b.py"])
+        j = self.commit(p)
+        self.assertIsNone(j["commit"])
+        self.assertTrue(j["all_paths_failed"])
+        self.assertEqual(len(j["failed"]), 2)
+        self.assertEqual(self.g(p, "rev-parse", "HEAD").stdout.strip(), before)
+
+    def test_empty_manifest_yields_no_commit_and_no_failures(self):
+        p = self.started_git()
+        self._manifest(p, [])
+        j = self.commit(p)
+        self.assertIsNone(j["commit"])
+        self.assertEqual(j["failed"], [])
+        self.assertFalse(j["all_paths_failed"])
+
+    def test_refuses_a_manifest_path_that_escapes_work_root(self):
+        # `add -A -- ../outside.txt` happily stages outside work_root, and the
+        # manifest is a list an orchestrator may have edited.
+        p = self.started_git()
+        (p.repo_root / "outside.txt").write_text("not ours\n", encoding="utf-8")
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py", "../outside.txt"])
+        j = self.commit(p)
+        self.assertEqual(self._committed(p), ["sub/src/a.py"])
+        esc = [f for f in j["failed"] if f["path"] == "../outside.txt"]
+        self.assertTrue(esc and "refused" in esc[0]["error"], j["failed"])
+
+    def test_excludes_plan_and_run_artifacts(self):
+        # plan_path is stored ABSOLUTE in state.json while the manifest is
+        # work_root-relative — a naive comparison never matches, so this has to
+        # actually be in the manifest for the assertion to mean anything.
+        p = self.started_git()
+        self._manifest(p, ["plan.md", ".dev-pipeline/state.json"])
+        j = self.commit(p)
+        self.assertIn("plan.md", j["excluded"])
+        self.assertIn(".dev-pipeline/state.json", j["excluded"])
+        self.assertIsNone(j["commit"])
+
+    def test_preserves_the_users_staged_work(self):
+        p = self.started_git(files={"src/mine.py": "committed\n"})
+        # The user's index state exists BEFORE the pipeline's first authoring
+        # stage, which is what snapshot-baseline captures.
+        (p.project / "src" / "mine.py").write_text("USER_STAGED\n", encoding="utf-8")
+        self.g(p, "add", "src/mine.py")
+        self.snapshot(p)
+        (p.project / "src" / "role.py").write_text("role\n", encoding="utf-8")
+        self._manifest(p, ["src/role.py"])
+        j = self.commit(p)
+        self.assertTrue(j["index_baseline_present"], j)
+        self.assertEqual(self.staged_content(p, "src/mine.py"), "USER_STAGED\n")
+
+    def test_without_a_capture_it_falls_back_to_the_old_clearing_behaviour(self):
+        # A run created by 7.9.0 and finished under 7.10.0 has no capture. There
+        # is then no way to tell a user-staged entry from a baseline-staged one,
+        # so this keeps exactly what such a run would have got before — clearing
+        # the index — rather than silently leaving the baseline junk staged.
+        p = self.started_git(files={"src/mine.py": "committed\n"})
+        (p.project / "src" / "mine.py").write_text("USER_STAGED\n", encoding="utf-8")
+        self.g(p, "add", "src/mine.py")
+        self.assertFalse((p.run_dir / "index-baseline.txt").exists())
+        self._manifest(p, [])
+        j = self.commit(p)
+        self.assertFalse(j["index_baseline_present"], j)
+        self.assertEqual(self.g(p, "diff", "--cached", "--name-only").stdout.strip(), "")
+
+    def test_does_not_leave_the_baseline_add_A_junk_staged(self):
+        """The other half of the symmetric fix.
+
+        `snapshot-baseline` stages EVERYTHING so `write-tree` has an index. The
+        blanket `git reset -q` this command replaces was doing two jobs at once:
+        destroying the user's staged work (bad) and dropping that junk (needed).
+        Removing it without restoring the captured index would leave a run's
+        caches staged, to be swept into the user's next commit.
+        """
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        self.snapshot(p)                       # captures the pre-add -A index
+        (p.project / ".pytest_cache").mkdir(exist_ok=True)
+        (p.project / ".pytest_cache" / "junk").write_text("cache\n", encoding="utf-8")
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self.snapshot(p, "--force")            # a real run absorbs the junk here
+        self.assertTrue(self.g(p, "ls-files", "--", ".pytest_cache").stdout.strip(),
+                        "fixture wrong: the junk should be staged by the baseline")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertTrue(j["index_restored"], j)
+        staged = self.g(p, "diff", "--cached", "--name-only").stdout.split()
+        self.assertEqual([s for s in staged if "pytest_cache" in s], [],
+                         f"baseline add -A junk left staged: {staged}")
+
+    def test_committed_paths_are_clean_in_the_index_afterwards(self):
+        # Without the post-commit refresh the committed paths read as staged
+        # deletions/modifications against the commit that just landed.
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        self.commit(p)
+        entries = [ln for ln in self.g(p, "status", "--porcelain").stdout.splitlines()
+                   if "src/a.py" in ln]
+        self.assertEqual(entries, [], f"index left dirty for a committed path: {entries}")
+
+    def test_index_baseline_captured_once_and_not_refreshed_by_force(self):
+        p = self.started_git()
+        self.snapshot(p)
+        cap = p.run_dir / "index-baseline.txt"
+        self.assertTrue(cap.exists())
+        first = cap.read_bytes()
+        (p.project / "later.py").write_text("x\n", encoding="utf-8")
+        self.snapshot(p, "--force")
+        self.assertEqual(cap.read_bytes(), first,
+                         "the capture must stay the pre-pipeline index, not be refreshed")
+
+    def test_non_git_project_reports_git_false_without_dying(self):
+        # states/done.md continues through the retrospective for a non-git
+        # project — this must not die() the way prepare-review-diff does.
+        p = self.started()
+        j = self.commit(p)
+        self.assertTrue(j["ok"])
+        self.assertFalse(j["git"])
+        self.assertEqual(j["reason"], "not_a_git_repo")
+
+    def test_commits_with_no_configured_identity(self):
+        # A bare `git init` fixture has no user.name/user.email; `git commit`
+        # would abort. The e2e repos are exactly this shape.
+        p = self.git_pipeline()
+        self.g(p, "config", "--unset", "user.email")
+        self.g(p, "config", "--unset", "user.name")
+        p.init()
+        p.advance()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertIsNotNone(j["commit"], j)
+
+    def test_co_author_trailer_is_added(self):
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        self.commit(p, "summary", "--co-author", "Model X <noreply@dev-pipeline.local>")
+        body = self.g(p, "log", "-1", "--format=%B").stdout
+        self.assertIn("Co-Authored-By: Model X <noreply@dev-pipeline.local>", body)
+
+
+class TestFinalizeWorktree(GitBookkeepingTestCase):
+    """The one command that writes to project_root's real checkout."""
+
+    def worktree_run(self, subdir="sub"):
+        p = self.git_pipeline(subdir=subdir)
+        p.init(worktree=True)
+        return p
+
+    def finalize(self, p):
+        r = run_driver("finalize-worktree", "--run", str(p.run_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def wt_commit(self, p, name="impl.txt", body="IMPL\n"):
+        (p.work_root / name).write_text(body, encoding="utf-8")
+        self.g(p, "add", "-A")
+        self.g(p, "-c", "user.email=t@e.com", "-c", "user.name=T",
+               "commit", "-qm", "pipeline work")
+
+    def head(self, p):
+        return subprocess.run(["git", "-C", str(p.project), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_rebases_and_fast_forwards_leaving_linear_history(self):
+        p = self.worktree_run()
+        self.wt_commit(p)
+        before = self.head(p)
+        j = self.finalize(p)
+        self.assertTrue(j["ok"] and j["rebased"] and j["merged"], j)
+        self.assertNotEqual(self.head(p), before)
+        parents = subprocess.run(
+            ["git", "-C", str(p.project), "rev-list", "--parents", "-1", "HEAD"],
+            capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(parents), 2, "expected a fast-forward, not a merge commit")
+        self.assertTrue((p.project / "impl.txt").exists())
+
+    def test_second_call_reports_already_merged_without_claiming_a_merge(self):
+        p = self.worktree_run()
+        self.wt_commit(p)
+        self.finalize(p)
+        j = self.finalize(p)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["reason"], "already_merged")
+        self.assertFalse(j["merged"])
+
+    def test_project_root_dirty_refuses_and_leaves_head_unmoved(self):
+        p = self.worktree_run()
+        self.wt_commit(p)
+        (p.project / ".gitkeep").write_text("user edit\n", encoding="utf-8")
+        before = self.head(p)
+        j = self.finalize(p)
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["reason"], "project_root_dirty")
+        # Repository-root-relative, unlike the work_root-relative delta paths.
+        self.assertEqual(j["dirty_paths"], ["sub/.gitkeep"])
+        self.assertEqual(self.head(p), before)
+
+    def test_rebase_conflict_reports_files_and_preserves_everything(self):
+        p = self.worktree_run()
+        self.wt_commit(p, ".gitkeep", "FROM WORKTREE\n")
+        (p.project / ".gitkeep").write_text("FROM MAIN\n", encoding="utf-8")
+        self.g(p, "-C", str(p.project))   # no-op guard for readability
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "-c", "user.email=t@e.com",
+                        "-c", "user.name=T", "commit", "-qm", "main moves"], check=True)
+        before = self.head(p)
+        j = self.finalize(p)
+        self.assertEqual(j["reason"], "rebase_conflict")
+        self.assertEqual(j["conflicting_files"], ["sub/.gitkeep"])
+        self.assertEqual(self.head(p), before)
+
+    def test_a_worktree_left_mid_rebase_is_not_misdiagnosed(self):
+        """The misclassification this whole command exists to remove.
+
+        A conflicted rebase detaches HEAD and leaves `UU` entries, so the
+        HEAD/dirty checks would call it `work_root_wrong_head` — and done.md's
+        prose for that tells the user to commit or discard, which is actively
+        wrong advice mid-resolution.
+        """
+        p = self.worktree_run()
+        self.wt_commit(p, ".gitkeep", "FROM WORKTREE\n")
+        (p.project / ".gitkeep").write_text("FROM MAIN\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "-c", "user.email=t@e.com",
+                        "-c", "user.name=T", "commit", "-qm", "main moves"], check=True)
+        self.finalize(p)                      # leaves the rebase stopped
+        j = self.finalize(p)                  # re-entry
+        self.assertEqual(j["reason"], "rebase_in_progress")
+        self.assertEqual(j["conflicting_files"], ["sub/.gitkeep"])
+
+    def test_non_worktree_run_is_a_noop(self):
+        p = self.started_git()
+        j = self.finalize(p)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["reason"], "not_a_worktree_run")
+
+    def test_dirty_check_ignores_the_runs_own_artifacts(self):
+        # .dev-pipeline/ is gitignored only when bootstrap-config/apply-config
+        # wrote that entry. With a hand-written config the worktree checkout
+        # itself lives under project_root/.dev-pipeline/worktrees/ and would
+        # otherwise make this check fail permanently.
+        p = self.worktree_run()
+        self.wt_commit(p)
+        gi = p.project / ".gitignore"
+        if gi.exists():
+            gi.unlink()
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "-c", "user.email=t@e.com",
+                        "-c", "user.name=T", "commit", "-qm", "track artifacts"],
+                       check=True)
+        j = self.finalize(p)
+        self.assertNotEqual(j["reason"], "project_root_dirty", j)
+
+
+class TestSyncSkillMirror(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.src = self.root / ".agents" / "skills" / "dev-pipeline"
+        self.src.mkdir(parents=True)
+        (self.src / "SKILL.md").write_text("v1\n", encoding="utf-8")
+        self.mirror = self.root / ".claude" / "skills" / "dev-pipeline"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def sync(self, *extra):
+        r = run_driver("sync-skill-mirror", "--project", str(self.root), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def test_absent_mirror_is_left_alone_by_default(self):
+        # done.md guarded this with `if [ -d ... ]`: creating it unconditionally
+        # would materialise a .claude/ tree in a Codex/Cline-only project.
+        j = self.sync()
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["reason"], "no_mirror")
+        self.assertFalse(j["mirrored"])
+        self.assertFalse((self.root / ".claude").exists())
+
+    def test_create_establishes_it(self):
+        j = self.sync("--create")
+        self.assertTrue(j["mirrored"] and j["created"])
+        self.assertEqual((self.mirror / "SKILL.md").read_text(encoding="utf-8"), "v1\n")
+
+    def test_refresh_replaces_wholesale_and_leaves_no_scratch(self):
+        self.sync("--create")
+        (self.mirror / "stale.md").write_text("stale\n", encoding="utf-8")
+        (self.src / "SKILL.md").write_text("v2\n", encoding="utf-8")
+        (self.src / "new.md").write_text("n\n", encoding="utf-8")
+        j = self.sync()
+        self.assertTrue(j["mirrored"] and j["mirror_existed"])
+        self.assertEqual((self.mirror / "SKILL.md").read_text(encoding="utf-8"), "v2\n")
+        self.assertTrue((self.mirror / "new.md").exists())
+        self.assertFalse((self.mirror / "stale.md").exists())
+        for leftover in ("dev-pipeline.staging", "dev-pipeline.old"):
+            self.assertFalse((self.mirror.parent / leftover).exists(), leftover)
+
+    def test_missing_source_refuses_and_preserves_the_mirror(self):
+        self.sync("--create")
+        shutil.rmtree(self.src)
+        j = self.sync()
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["reason"], "source_missing")
+        self.assertEqual((self.mirror / "SKILL.md").read_text(encoding="utf-8"), "v1\n")
+
+    def test_replaces_a_symlinked_mirror(self):
+        # A 4.0.0-dev install left a symlink here; rmtree/copytree misbehave on it.
+        self.mirror.parent.mkdir(parents=True, exist_ok=True)
+        self.mirror.symlink_to(self.src, target_is_directory=True)
+        j = self.sync()
+        self.assertTrue(j["mirrored"], j)
+        self.assertFalse(self.mirror.is_symlink())
+        self.assertEqual((self.mirror / "SKILL.md").read_text(encoding="utf-8"), "v1\n")
+
+    def test_commit_stages_both_trees(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "T"], check=True)
+        self.sync("--create")
+        j = self.sync("--commit", "self-evolution: tweak")
+        self.assertTrue(j["committed"], j)
+        files = subprocess.run(
+            ["git", "-C", str(self.root), "show", "--name-only", "--format=", "HEAD"],
+            capture_output=True, text=True).stdout.split()
+        self.assertTrue(any(f.startswith(".agents/") for f in files), files)
+        self.assertTrue(any(f.startswith(".claude/") for f in files), files)
+
+
+class TestFindProject(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+        (self.root / ".dev-pipeline").mkdir(parents=True)
+        (self.root / ".dev-pipeline" / "dev-pipeline.config.json").write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def find(self, frm=None):
+        args = ["find-project"] + (["--from", str(frm)] if frm else [])
+        r = run_driver(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def test_walks_up_from_a_nested_directory(self):
+        deep = self.root / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        j = self.find(deep)
+        self.assertTrue(j["found"])
+        self.assertEqual(pathlib.Path(j["project_root"]), self.root)
+
+    def test_accepts_a_file_and_searches_from_its_directory(self):
+        plan = self.root / "a" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("# plan\n", encoding="utf-8")
+        j = self.find(plan)
+        self.assertTrue(j["found"])
+        self.assertEqual(pathlib.Path(j["project_root"]), self.root)
+
+    def test_reports_not_found_without_dying(self):
+        elsewhere = pathlib.Path(tempfile.mkdtemp())
+        try:
+            j = self.find(elsewhere)
+            self.assertFalse(j["found"])
+            self.assertIsNone(j["project_root"])
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+
+    def test_resolves_symlinks_to_physical_paths(self):
+        # Deliberate difference from the shell loop's logical `$(pwd)`.
+        link = pathlib.Path(tempfile.mkdtemp()) / "link"
+        link.symlink_to(self.root, target_is_directory=True)
+        try:
+            j = self.find(link)
+            self.assertTrue(j["found"])
+            self.assertEqual(pathlib.Path(j["project_root"]), self.root)
+        finally:
+            shutil.rmtree(link.parent, ignore_errors=True)
+
+
 class TestCollectDeltaIndependentOracle(GitBookkeepingTestCase):
     """One assertion whose expectation does NOT come from git at all.
 
