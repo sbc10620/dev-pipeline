@@ -1202,6 +1202,54 @@ class TestAttemptAutoRecord(PipelineTestCase):
         self.assertIn("RAW LOG BODY 3", body)
         self.assertIn("log excerpt trimmed", body)
 
+    def test_trimming_preserves_a_review_entrys_findings(self):
+        """The trimmer must only recognise a log block inside a `state=test`
+        entry — the only kind that has one. A review entry whose relayed text
+        happens to contain a `Log excerpt:` line would otherwise have everything
+        after it swallowed, permanently losing the `Findings:` list."""
+        p = self.started()
+        self.to_test_state(p)
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        p.write_review_result(
+            verdict="needs-attention",
+            summary="the tester printed\nLog excerpt:\nand then stopped",
+            findings=[finding(severity="critical", title="FIRST FINDING", file="src/a.py"),
+                      finding(severity="critical", title="SECOND FINDING", file="src/b.py")])
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        # A later append is what triggers trimming of everything before it.
+        p.write_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+        p.write_test_result(status="fail", failure_type="code",
+                            failure_details="later failure", log_excerpt="LATER LOG")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+
+        body = (p.run_dir / "attempts.md").read_text(encoding="utf-8")
+        self.assertIn("FIRST FINDING", body)
+        self.assertIn("SECOND FINDING", body)
+
+    def test_trimming_does_not_reflow_unusual_whitespace(self):
+        """splitlines() also breaks on \\r, \\x0b, \\x0c and U+2028/9 — all of which
+        occur in real test output — so rejoining on "\\n" would silently rewrite
+        the failure_details the trimmer is supposed to preserve."""
+        p = self.started()
+        self.to_test_state(p)
+        p.write_test_result(status="fail", failure_type="code",
+                            failure_details="progress \r bar \x0c page", log_excerpt="LOG ONE")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        p.write_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+        p.write_test_result(status="fail", failure_type="code",
+                            failure_details="second", log_excerpt="LOG TWO")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+
+        # read_bytes, not read_text: read_text would itself translate the \r we
+        # are asserting survived, and pass regardless.
+        body = (p.run_dir / "attempts.md").read_bytes().decode("utf-8")
+        self.assertIn("progress \r bar \x0c page", body)
+        self.assertNotIn("LOG ONE", body)      # still trimmed
+        self.assertIn("LOG TWO", body)
+
     def test_an_oversized_log_excerpt_is_capped(self):
         """dp-tester.md asks for ~30 lines and the schema enforces no maximum, so
         a runaway excerpt would land in attempts.md AND inline in the retry
@@ -1269,6 +1317,40 @@ class TestStats(PipelineTestCase):
         self.assertEqual(stage["prompt_bytes"], 120)
         self.assertEqual(j["totals"]["prompt_bytes"], 120)
         self.assertEqual(j["totals"]["runner_log_bytes"], 7)
+
+    def test_result_bytes_are_counted_once_per_iteration_not_per_role(self):
+        """Result files belong to the iteration, so counting them inside the role
+        loop multiplies them by however many roles ran — an inflated line item in
+        the one tool whose whole purpose is to be trusted as a measurement."""
+        p = self.started()
+        self.to_test_state(p)
+        iter_dir = p.run_dir / "iterations" / "1"
+        iter_dir.mkdir(parents=True, exist_ok=True)
+        (iter_dir / "test-result.json").write_text("x" * 100, encoding="utf-8")
+        for role in ("tester", "reviewer", "implementor"):
+            (iter_dir / f"{role}-system.txt").write_text("s", encoding="utf-8")
+        # The fixture already wrote a result file of its own, so derive the
+        # expectation rather than hardcoding it — the point is that it is counted
+        # ONCE, not three times for the three roles below.
+        expected = sum(f.stat().st_size
+                       for d in (p.run_dir / "iterations").glob("*") if d.is_dir()
+                       for f in d.glob("*result*.json"))
+        j = run_driver("stats", "--run", str(p.run_dir)).json
+        # Three roles ran; counting the result files inside the role loop would
+        # report 3x this.
+        self.assertEqual(j["totals"]["stage_count"], 3)
+        self.assertEqual(j["totals"]["result_bytes"], expected)
+
+    def test_iterations_are_ordered_numerically(self):
+        p = self.started()
+        self.to_test_state(p)
+        for n in ("0", "2", "10"):
+            d = p.run_dir / "iterations" / n
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tester-system.txt").write_text("s", encoding="utf-8")
+        j = run_driver("stats", "--run", str(p.run_dir)).json
+        seen = [s["iteration"] for s in j["stages"]]
+        self.assertEqual(seen, sorted(seen, key=int))
 
 
 class TestResume(PipelineTestCase):
@@ -2625,7 +2707,9 @@ class TestAdvanceEchoes(PipelineTestCase):
         titles = [f["title"] for f in r.json["findings"]]
         self.assertEqual(titles, ["blocks one", "blocks two"])
 
-    def test_review_retry_findings_are_capped(self):
+    def test_review_retry_echoes_every_blocking_finding_never_a_prefix(self):
+        """Blocking findings are requirements, not a digest — the retry role has
+        to clear all of them, so none may be dropped however many there are."""
         p = self.started()
         self.to_test_state(p)
         p.write_test_result(status="pass")
@@ -2635,24 +2719,59 @@ class TestAdvanceEchoes(PipelineTestCase):
             findings=[finding(severity="critical", title=f"f{i}", file="src/a.py")
                       for i in range(20)])
         r = p.advance()
-        self.assertEqual(len(r.json["findings"]), 8)
+        self.assertEqual([f["title"] for f in r.json["findings"]],
+                         [f"f{i}" for i in range(20)])
+
+    def test_the_finding_that_decided_the_route_is_always_echoed(self):
+        """`touches_tests` routes on a test_paths finding anywhere in `blocking`.
+        Truncating the echo could therefore send the run to the test author while
+        withholding the one finding it was dispatched to fix — leaving it with
+        nothing but production findings it is forbidden to touch, and burning an
+        iteration. dp-test-implementor.md Rule 12 tells it to expect that finding
+        in these inputs."""
+        p = self.started(tdd_mode=True)
+        self.assertEqual(p.advance().json["next_state"], "test_implementation")
+        p.write_test_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "red_test")
+        p.write_red_test_result(status="fail", failure_type="code")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        p.write_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+
+        # The test-file finding sits past any plausible prefix cap.
+        findings = [finding(severity="critical", title=f"prod {i}", file=f"src/f{i}.py")
+                    for i in range(12)]
+        findings.append(finding(severity="critical", title="THE TEST BUG",
+                                file="tests/test_x.py"))
+        p.write_review_result(verdict="needs-attention", findings=findings)
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test_implementation")
+        titles = [f["title"] for f in r.json["findings"]]
+        self.assertIn("THE TEST BUG", titles)
+        # And it reaches the role's own prompt, not just the echo.
+        si = json.loads((pathlib.Path(r.json["iter_dir"]) / "stage-input.json")
+                        .read_text(encoding="utf-8"))
+        self.assertIn("THE TEST BUG",
+                      [f["title"] for f in si["inputs"]["findings"]])
 
     def test_verdict_gating_keeps_the_whole_finding_set(self):
         """With review_block_severity null there is no severity to filter on, so
-        `blocking` is the entire set — the cap must not silently drop findings
-        that the gate does consider blocking."""
+        `blocking` is the entire set and every finding blocks — enough of them to
+        catch a prefix cap, which two findings would not."""
         p = self.started(review_block_severity=None)
         self.to_test_state(p)
         p.write_test_result(status="pass")
         self.assertEqual(p.advance().json["next_state"], "review")
         p.write_review_result(
             verdict="needs-attention",
-            findings=[finding(severity="low", title="low one", file="src/a.py"),
-                      finding(severity="medium", title="medium one", file="src/b.py")])
+            findings=[finding(severity="low", title=f"low {i}", file=f"src/{i}.py")
+                      for i in range(20)])
         r = p.advance()
         self.assertEqual(r.json["next_state"], "implementation")
         self.assertEqual([f["title"] for f in r.json["findings"]],
-                         ["low one", "medium one"])
+                         [f"low {i}" for i in range(20)])
 
     def test_terminal_failure_report_keeps_every_finding(self):
         """The `report_failure` echo is a final report for a HUMAN, not a role
@@ -4987,6 +5106,39 @@ class TestRepairBoundary(GitBookkeepingTestCase):
         keep = p.project / "src" / "keep.py"
         self.assertTrue(keep.exists(), "a tracked file was DELETED on a checkout failure")
         self.assertEqual(keep.read_text(encoding="utf-8"), "VIOLATED\n")
+        self.assertNotIn("src/keep.py", j["removed"])
+        self.assertIn("src/keep.py", [f["path"] for f in j["failed"]])
+
+    def test_index_mode_refuses_to_delete_when_the_index_cannot_be_read(self):
+        """Absence must be proved POSITIVELY, never inferred from a probe that
+        merely failed — that is the same delete-on-failure inference 7.5.2/7.5.3
+        removed, one probe further back. It matters most precisely here: a
+        corrupt index is also what invalidates the cache-tree the baseline hangs
+        off, i.e. what puts the run in `index` mode to begin with, so the two
+        failures are correlated rather than independent."""
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        (p.run_dir / "baseline.json").write_text(
+            json.dumps({"tree": "f" * 40, "prefix": ""}), encoding="utf-8")
+        (p.run_dir / "baseline-tree.txt").write_text("f" * 40 + "\n", encoding="utf-8")
+
+        (p.project / "src" / "keep.py").write_text("VIOLATED\n", encoding="utf-8")
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        cf = p.project / "changed.txt"
+        cf.write_text("src/keep.py\ntests/t.py\n", encoding="utf-8")
+
+        git_dir = pathlib.Path(self.g(p, "rev-parse", "--absolute-git-dir").stdout.strip())
+        index = git_dir / "index"
+        saved = index.read_bytes()
+        index.write_bytes(b"GARBAGE")
+        try:
+            j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        finally:
+            index.write_bytes(saved)
+
+        keep = p.project / "src" / "keep.py"
+        self.assertTrue(keep.exists(), "a tracked file was DELETED on an unreadable index")
         self.assertNotIn("src/keep.py", j["removed"])
         self.assertIn("src/keep.py", [f["path"] for f in j["failed"]])
 

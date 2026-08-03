@@ -1183,11 +1183,20 @@ def _append_attempt_entry(attempts_path: pathlib.Path, state_label: str, iters: 
     label = (f"### Attempt — state={state_label}, test_implementation_iter={ti_n}, "
              f"test_iter={test_n}, review_iter={review_n} ({now_iso()})")
     entry = f"\n{label}\n\n{text}\n"
-    current = attempts_path.read_text(encoding="utf-8") if attempts_path.exists() else ""
+    # newline="" on BOTH ends: the default universal-newline translation would
+    # rewrite every \r and \r\n already in the file to \n on read, silently
+    # mangling a preserved failure_details (test output is full of \r — progress
+    # bars, spinners). Rewriting the whole file on every append makes that a
+    # cumulative corruption, not a one-off.
+    current = ""
+    if attempts_path.exists():
+        with open(attempts_path, "r", encoding="utf-8", newline="") as fh:
+            current = fh.read()
     if "_No attempts recorded yet._" in current:
         current = current.replace("_No attempts recorded yet._", "").rstrip()
     current = _trim_previous_log_excerpts(current)
-    attempts_path.write_text(current + entry + "\n", encoding="utf-8")
+    with open(attempts_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(current + entry + "\n")
 
 
 _ATTEMPT_HEADER_PREFIX = "### Attempt — state="
@@ -1208,18 +1217,29 @@ def _trim_previous_log_excerpts(text: str) -> str:
     always keeps its full excerpt.
 
     A block runs from a lone `Log excerpt:` line to the next attempt header (or
-    EOF). Idempotent: an already-trimmed block has no header line left to match.
+    EOF), and is only recognised INSIDE a `state=test` entry — the only kind
+    `_test_failure_text` gives a log excerpt to. Without that restriction, a
+    review entry whose relayed `summary` happened to contain a `Log excerpt:`
+    line would swallow the `Findings:` list after it, permanently.
+
+    split("\\n"), NOT splitlines(): splitlines() also breaks on \\r, \\x0b, \\x0c,
+    \\x85 and U+2028/U+2029, all of which occur in real test output (progress
+    bars, form feeds) — rejoining on "\\n" would silently rewrite preserved
+    failure_details. Same reasoning as _resolve_changed_paths.
     """
-    out, skipping = [], False
-    for line in text.splitlines():
+    out, skipping, in_test_entry = [], False, False
+    for line in text.split("\n"):
+        is_header = line.startswith(_ATTEMPT_HEADER_PREFIX)
         if skipping:
             # Only a real attempt header ends the block. Matching a bare "###"
             # would let a markdown heading inside a log excerpt end it early.
-            if line.startswith(_ATTEMPT_HEADER_PREFIX):
+            if is_header:
                 skipping = False
             else:
                 continue
-        if line.strip() == _LOG_EXCERPT_HEADER:
+        if is_header:
+            in_test_entry = line.startswith(f"{_ATTEMPT_HEADER_PREFIX}test,")
+        elif in_test_entry and line.strip() == _LOG_EXCERPT_HEADER:
             out.append(_LOG_EXCERPT_TRIMMED)
             skipping = True
             continue
@@ -1266,8 +1286,10 @@ def _test_failure_text(result: dict) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-# Shared by the attempts.md record and the retry echo, so the two cannot drift.
-_MAX_ECHOED_FINDINGS = 8
+# attempts.md is a human-readable history, so its finding list is a summary and
+# is capped. The retry ECHO is not — see cmd_advance's review branch: every
+# blocking finding is a requirement the role must clear, so none may be dropped.
+_MAX_SUMMARISED_FINDINGS = 8
 
 
 def _review_failure_text(result: dict) -> str:
@@ -1280,7 +1302,7 @@ def _review_failure_text(result: dict) -> str:
     findings = result.get("findings") or []
     if findings:
         lines = ["Findings:"]
-        for f in findings[:_MAX_ECHOED_FINDINGS]:
+        for f in findings[:_MAX_SUMMARISED_FINDINGS]:
             sev = f.get("severity", "?")
             loc = f" ({f['file']})" if f.get("file") else ""
             title = (f.get("title") or "").strip()
@@ -1788,18 +1810,25 @@ def cmd_advance(args) -> None:
                          "attempts_path": attempts_path,
                          "verdict": result.get("verdict"),
                          "summary": result.get("summary", ""),
-                         # BLOCKING findings only, capped. Unlike the
-                         # `report_failure` echo above — which is a final report
-                         # for a human and keeps the full set — this one is
-                         # rendered straight into the retry role's user prompt
-                         # (assemble_prompt dumps it as one JSON line, `body` and
-                         # `recommendation` included). The whole set was both the
-                         # largest inline payload of any echo and a pile of
-                         # advisory findings the role is not being asked to fix.
-                         # Under verdict-based gating (review_block_severity is
-                         # None) `blocking` is still the entire set, so nothing
-                         # is lost where there is no severity to filter on.
-                         "findings": blocking[:_MAX_ECHOED_FINDINGS]}
+                         # BLOCKING findings only — and ALL of them, never a
+                         # truncated prefix. This is rendered straight into the
+                         # retry role's user prompt (assemble_prompt dumps it as
+                         # one JSON line, `body` and `recommendation` included),
+                         # so dropping the advisory findings the role is not
+                         # being asked to fix is a real saving. Dropping BLOCKING
+                         # ones is not a saving, it is a lost requirement:
+                         #   * `touches_tests` above routes on the presence of a
+                         #     test_paths finding anywhere in `blocking`, so a
+                         #     prefix cap can send the run to the test author
+                         #     while withholding the very finding that sent it
+                         #     there (and dp-test-implementor.md Rule 12 tells it
+                         #     to expect that finding in these inputs);
+                         #   * under verdict gating (review_block_severity None)
+                         #     `blocking` is the ENTIRE set, so a cap silently
+                         #     hides work the role must still clear.
+                         # Every blocking finding has to be fixed before the gate
+                         # passes, so every one of them belongs in the prompt.
+                         "findings": blocking}
                 if touches_tests:
                     extra["test_implementor_config"] = cfg["llm"].get("test_implementor", {})
                 _append_attempt_entry(pathlib.Path(attempts_path), "review",
@@ -2113,24 +2142,30 @@ def cmd_stats(args) -> None:
     run_dir = pathlib.Path(args.run).resolve()
     state = load_state(run_dir)
 
+    def _iter_key(d: pathlib.Path):
+        # Iteration dirs are numeric, so sort them numerically — lexicographic
+        # ordering puts '10' between '0' and '2'.
+        return (0, int(d.name)) if d.name.isdigit() else (1, 0, d.name)
+
     stages, totals = [], {"system": 0, "user": 0, "log": 0, "result": 0}
-    for iter_dir in sorted((run_dir / "iterations").glob("*")):
-        if not iter_dir.is_dir():
-            continue
+    for iter_dir in sorted((p for p in (run_dir / "iterations").glob("*") if p.is_dir()),
+                           key=_iter_key):
+        # Per ITERATION, not per role: the result files belong to the iteration
+        # as a whole, so counting them inside the role loop would multiply them
+        # by the number of roles that ran.
+        totals["result"] += sum(_file_size(f) or 0 for f in iter_dir.glob("*result*.json"))
         for role in sorted(ROLE_META):
             sys_b = _file_size(iter_dir / f"{role}-system.txt")
             if sys_b is None:
                 continue  # this role did not run in this iteration
             user_b = _file_size(iter_dir / f"{role}-user.txt") or 0
             log_b = _file_size(iter_dir / f"{role}-runner.log") or 0
-            result_b = sum(_file_size(p) or 0 for p in iter_dir.glob("*result*.json"))
             stages.append({"iteration": iter_dir.name, "role": role,
                            "system_bytes": sys_b, "user_bytes": user_b,
                            "log_bytes": log_b, "prompt_bytes": sys_b + user_b})
             totals["system"] += sys_b
             totals["user"] += user_b
             totals["log"] += log_b
-            totals["result"] += result_b
 
     history = state.get("history", [])
     emit({
@@ -3145,7 +3180,9 @@ def cmd_repair_boundary(args) -> None:
     nothing to do with the path being new. What "confirmed" means depends on the
     mode: `tree` probes the baseline tree (`cat-file -e`, prefix-aware), `index`
     (the degraded path, taken when no baseline tree resolves) probes the index
-    (`ls-files --error-unmatch`) — a tracked path is never deleted there either.
+    (`ls-files`, requiring rc 0 AND empty output). Both are POSITIVE proofs of
+    absence — a probe that merely fails proves nothing and never authorises a
+    delete.
     """
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
@@ -3229,14 +3266,28 @@ def cmd_repair_boundary(args) -> None:
             else:
                 # A failed `checkout` is NOT on its own a licence to delete —
                 # that inference is exactly what 7.5.2/7.5.3 removed from the
-                # tree branch above, where a `cat-file -e` probe now confirms the
-                # absence first. There is no baseline tree to probe here, but the
-                # index answers the same question: a TRACKED path existed before
-                # this role ran, so a checkout that failed for some other reason
-                # (an index lock, an unmerged entry) must not take it out.
-                tracked = _git(work_root, "ls-files", "--error-unmatch", "--",
-                               _pathspec(p)).returncode == 0
-                if tracked:
+                # tree branch above, where a `cat-file -e` probe confirms the
+                # absence first. There is no baseline tree to probe here, so the
+                # index answers the same question: a path tracked in it existed
+                # before this role ran, and a checkout that failed for some other
+                # reason (an index lock, an unmerged entry) must not take it out.
+                #
+                # The probe must confirm absence POSITIVELY. `ls-files
+                # --error-unmatch` exits non-zero both for "not in the index" and
+                # for a hard failure (an unreadable or corrupt index), and
+                # treating that one exit code as "untracked" would reinstate the
+                # same delete-on-failure inference one probe further back — worse
+                # here than it looks, because a corrupt index is *also* what
+                # invalidates the cache-tree the baseline hangs off, i.e. exactly
+                # what puts this run in `index` mode to begin with. So: rc 0 with
+                # empty stdout is the only thing that proves untracked.
+                probe = _git(work_root, "ls-files", "--", _pathspec(p))
+                if probe.returncode != 0:
+                    failed.append({"path": p, "error":
+                                   "could not read the index to confirm this path is new "
+                                   f"({(probe.stderr or probe.stdout).strip()}); refusing to delete"})
+                    continue
+                if probe.stdout.strip():
                     failed.append({"path": p, "error": (co.stderr or co.stdout).strip()
                                    or "checkout failed for a tracked path; refusing to delete"})
                     continue

@@ -60,15 +60,27 @@ No rule was weakened. What moved:
   user prompt — `assemble_prompt` renders it as one JSON line with every `body` and
   `recommendation`, making it the largest inline payload of any echo, and most of it
   advisory findings the role is not being asked to fix. It now echoes the **blocking**
-  findings only, capped at 8 — `blocking` was already computed one line above and simply
-  unused. Under verdict-based gating (`review_block_severity: null`) that is still the
-  whole set, so nothing is lost where there is no severity to filter on. The terminal
-  `report_failure` echo deliberately keeps everything: it is a report for a human.
+  findings only — `blocking` was already computed one line above and simply unused —
+  and **all** of them, never a truncated prefix. (An 8-item cap was written first and
+  removed before release: adversarial review showed it could withhold the very finding
+  the run was routed for. `touches_tests` routes on a `test_paths` finding anywhere in
+  `blocking`, so with that finding past the cap the driver sent the run to the test
+  author while handing it nothing but production findings it is forbidden to touch —
+  and under verdict gating, where every finding blocks, the cap simply hid work. Every
+  blocking finding is a requirement, so none may be dropped.) The terminal
+  `report_failure` echo keeps everything, blocking or not: it is a report for a human.
 - **`attempts.md` grew without bound** while every authoring role is told to read it in
   full on every retry — so retry N paid for all N−1 earlier test logs. Only the newest
   entry keeps its raw log excerpt now; every entry's `failure_details` and label survive,
   so `dp-implementor.md` Rule 13's "is this already recorded?" check still works.
-  Quadratic → linear.
+  Quadratic → linear. The trimmer recognises a log block only inside a `state=test`
+  entry (the only kind that has one), so a review entry whose relayed text happens to
+  contain a `Log excerpt:` line does not have its `Findings:` list swallowed.
+- **`attempts.md` is now read and written with `newline=""`.** It was rewritten in full
+  on every append through `read_text`/`write_text`, whose universal-newline translation
+  turned every `\r` already in the file into `\n` — so a preserved `failure_details`
+  carrying progress-bar or spinner output was silently re-flowed, cumulatively, once per
+  retry. Pre-existing; found while testing the trimming above.
 - **An oversized log excerpt is capped** (40 lines / 4,000 chars, tail kept). `dp-tester.md`
   asks for ~30 lines and `test-result.schema.json` enforced no maximum.
 - `RUNNERS.md` gains a **§Cost** table right-sizing the model per role, and
@@ -85,19 +97,33 @@ and only ever on a confirmed absence. The `tree` branch does that. The `index` b
 the degraded path taken when no baseline tree resolves — did the opposite: it deleted
 whenever `checkout` returned non-zero, which is the exact inference 7.5.2 and 7.5.3
 removed. A checkout can fail for reasons unrelated to the path being new (an index lock,
-an unmerged entry), and the file then went. It now probes the index
-(`ls-files --error-unmatch`) and reports a tracked path as `failed` instead. Narrow to
-reach — it needs an unusable baseline *and* an unusual git failure — but the loss is
-unrecoverable, so it is fixed. The existing test covered only the branch where `checkout`
-succeeds, and its comment asserted the branch "can only ever no-op".
+an unmerged entry), and the file then went. The existing test covered only the branch
+where `checkout` succeeds, and its comment asserted the branch "can only ever no-op".
+
+The absence is now proved **positively**: `git ls-files -- <path>` must exit 0 *and*
+print nothing. A first attempt used `ls-files --error-unmatch` and read its exit code,
+which adversarial review showed reinstates the same delete-on-failure inference one probe
+further back — that command also exits non-zero on an unreadable or corrupt index. Worse
+than it sounds: a corrupt index is *also* what invalidates the cache-tree the baseline
+hangs off, i.e. exactly what puts a run in `index` mode to begin with, so the two failures
+are correlated rather than independent. With a garbage `.git/index` the "fixed" version
+still deleted a committed file while reporting `ok: true`.
 
 **New `driver stats --run <run_dir>`** reports per-stage assembled-prompt and runner-log
 sizes, `attempts.md`/contract/manifest sizes, and the transition count, so a cost change
 can be measured against a before/after run instead of argued about — the standard
 `RUNNERS.md` already holds itself to.
 
-**Testing.** 383 tests (was 366). Both the `repair-boundary` fix and the findings cap
-were verified by reverting them and confirming the named test fails.
+**Also fixed in `stats` before release** (both found by the same review, both now tested):
+`result_bytes` was summed inside the per-role loop, inflating it by the number of roles
+that ran in each iteration — the wrong defect to ship in the one tool whose purpose is to
+be trusted as a measurement — and iteration directories were ordered lexicographically
+(`0`, `10`, `2`).
+
+**Testing.** 389 tests (was 366). Every behavioural fix in this release was verified by
+reverting it and confirming the named test fails. Two of the tests written for the first
+draft were replaced after review showed they could not fail: the verdict-gating test used
+two findings where the cap was eight, and no test asserted `result_bytes` at all.
 
 ## [7.10.3] - 2026-08-03
 

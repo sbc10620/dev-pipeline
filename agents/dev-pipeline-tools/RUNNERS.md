@@ -158,7 +158,7 @@ often.** Pick per role; it is a config-only change with no code behind it.
 
 | Role | Runs per run | What the role actually does | Model tier |
 |---|---|---|---|
-| `tester` (incl. `red_test`) | **2–5+** — every `test` state, every retry, plus the RED gate | Runs three configured commands verbatim and reports exit codes. It is forbidden from inferring commands (`dp-tester.md` Rule 1) or from judging output subjectively (Rule 5). The only judgment is the `code`-vs-`environment` split, with an explicit "when in doubt, `code`" tiebreak. | **Small/fast.** The most-invoked role and the least demanding one. |
+| `tester` (incl. `red_test`) | **2–5+** — every `test` state, every retry, plus the RED gate | Runs three configured commands verbatim and reports exit codes. It is forbidden from inferring commands (`dp-tester.md` Rule 1) or from judging output subjectively (Rule 5). The one real judgment is the `code`-vs-`environment` split, with an explicit "when in doubt, `code`" tiebreak. | **Small/fast, but see the caveat below.** The most-invoked role and the least demanding one. |
 | `implementor` | 1 per iteration | Writes production code against the contract; explores the codebase. | Strong. |
 | `test_implementor` | 1 per authoring pass | Writes tests that must fail for the right reason first. | Strong. |
 | `reviewer` | 1 per iteration | Adversarial read of the diff against the contract — the gate that catches what the tests do not. | Strong. Do not economise here; a missed finding costs a whole extra iteration. |
@@ -167,6 +167,17 @@ often.** Pick per role; it is a config-only change with no code behind it.
 A wasted iteration re-runs implementor + tester + reviewer, so **the largest
 saving available is not a cheaper model — it is not needing the retry.** Weaken
 the tester, not the reviewer.
+
+**Caveat on the tester — its two outputs are not equally cheap to get wrong.**
+`status` is mechanical (exit codes, Rule 5), but the same field is read with
+**inverted** meaning by `red_test`, where a wrong `pass` re-authors the tests and
+spends `iterations.test_implementation`. And `failure_type: "environment"` halts
+the run outright with no retry (`cmd_advance`'s `test` branch), so a
+misclassification there ends the run. Neither is hard — the role prose gives an
+explicit "when in doubt, `code`" tiebreak precisely so the judgment stays cheap —
+but if you see a small model producing spurious `environment` classifications or
+vacuous RED confirmations on your project, that is the signal to move this role
+back up a tier. Verify on your own project rather than assuming either way.
 
 To use a different model, change the CLI's own model flag in the template
 (`claude --model <name>`, `codex -c model=<name>`, or cline's configured
