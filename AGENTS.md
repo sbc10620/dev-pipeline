@@ -414,6 +414,13 @@ way the SKILL does), and use the standard library only — no LLM/codex invoked:
   `TestCollectDeltaIndependentOracle` keeps one assertion whose expectation is written by
   hand rather than derived from git, so a bug in `collect-delta` cannot make the pipeline
   and its oracle agree.
+
+  `run_pipeline_to_done(worktree=True)` drives a `--worktree` run through
+  `finalize-worktree` + `cleanup-worktree`, in the **subdirectory layout**. Both matter:
+  before 7.10.1 those two commands were never reached end-to-end, and with repo root ==
+  project root the test cannot fail (verified — the repo-root version passes with the
+  `worktree_path` fix reverted, the subdirectory one reproduces git's original
+  "is not a working tree").
 - **`e2e_llm.py`** — the same engine wired to real `claude` runners (opt-in; skipped without
   the CLI on `PATH`).
 

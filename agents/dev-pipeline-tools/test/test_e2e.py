@@ -141,12 +141,34 @@ class E2ETestCase(unittest.TestCase):
         plan.write_text("\n".join(body), encoding="utf-8")
         return plan
 
-    def _run(self, tdd, stage_impl=False, violate_once=False):
+    def _use_subdirectory_layout(self):
+        """Rebuild the fixture with the project root a STRICT SUBDIRECTORY of the
+        repository, and point `self.proj` at it.
+
+        This is the layout where work_root != the repository root and where the
+        two git path namespaces diverge — every defect in this series that
+        deleted or leaked something lived there, and the default fixture (repo
+        root == project root) cannot reach any of them.
+        """
+        root = pathlib.Path(self._tmp.name)
+        repo = root / "repo"
+        proj = repo / "sub"
+        proj.mkdir(parents=True)
+        (repo / ".gitignore").write_text("sub/.dev-pipeline/\n", encoding="utf-8")
+        (proj / "README.md").write_text("# e2e target\n", encoding="utf-8")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.email=e2e@x", "-c", "user.name=e2e",
+             "commit", "-q", "-m", "baseline")
+        self.proj = proj
+        return repo
+
+    def _run(self, tdd, stage_impl=False, violate_once=False, worktree=False):
         cfg = self._write_config(tdd, stage_impl=stage_impl, violate_once=violate_once)
         plan = self._write_plan(tdd)
         return e2e_lib.run_pipeline_to_done(
             project_root=self.proj, driver_path=DRIVER,
-            plan_path=plan, config_path=cfg, tdd_mode=tdd)
+            plan_path=plan, config_path=cfg, tdd_mode=tdd, worktree=worktree)
 
     # -- the two cases -----------------------------------------------------
 
@@ -210,6 +232,56 @@ class E2ETestCase(unittest.TestCase):
         # junk) + manifest-scoped re-stage — the actual user-visible harm.
         self.assertIsNotNone(s["commit"])
         self.assertEqual(_committed_files(self.proj), ["src/impl.txt", "tests/gen.txt"])
+
+    def test_worktree_run_merges_back_and_cleans_up(self):
+        """The first end-to-end exercise of --worktree.
+
+        Until 7.10.1 `finalize-worktree`/`cleanup-worktree` were only ever
+        reached from unit tests, and the bug that hid there — cleanup passing
+        work_root where `git worktree remove` needs the CHECKOUT ROOT, so the
+        checkout and branch leaked on every run — was invisible to this suite.
+
+        Runs in the SUBDIRECTORY layout deliberately: with repo root == project
+        root the two paths coincide and this test cannot fail, which is exactly
+        how the bug survived (verified — the repo-root version passes with the
+        fix reverted).
+        """
+        repo = self._use_subdirectory_layout()
+        s = self._run(tdd=False, worktree=True)
+        self.assertEqual(s["final_state"], "done", s)
+        # The run edited an isolated checkout, not the project's own tree.
+        self.assertNotEqual(pathlib.Path(s["work_root"]), self.proj)
+        self.assertIsNotNone(s["commit"])
+
+        # …and its commit landed in project_root as a fast-forward.
+        self.assertTrue(s["finalize"]["merged"], s["finalize"])
+        # Repository-root-relative here: the project root is `sub/`.
+        self.assertEqual(_committed_files(repo), ["sub/src/impl.txt"])
+        parents = subprocess.run(
+            ["git", "-C", str(repo), "rev-list", "--parents", "-1", "HEAD"],
+            capture_output=True, text=True, env=e2e_lib.GIT_ENV).stdout.split()
+        self.assertEqual(len(parents), 2, "expected linear history, not a merge commit")
+        self.assertTrue((self.proj / "src" / "impl.txt").exists())
+
+        # …and the worktree CHECKOUT ROOT + branch are gone, not leaked. Asserting
+        # on the checkout root (work_root's parent here) is what makes this bite:
+        # cleanup was handed work_root, which `git worktree remove` rejects.
+        self.assertTrue(s["cleanup"]["worktree_removed"], s["cleanup"])
+        checkout_root = pathlib.Path(
+            json.loads((pathlib.Path(s["run_dir"]) / "state.json")
+                       .read_text(encoding="utf-8"))["worktree_path"])
+        self.assertNotEqual(checkout_root, pathlib.Path(s["work_root"]),
+                            "fixture wrong: this must be the subdirectory layout")
+        self.assertFalse(checkout_root.exists(), "worktree checkout leaked")
+        branches = subprocess.run(["git", "-C", str(repo), "branch", "--list",
+                                   "dev-pipeline/*"],
+                                  capture_output=True, text=True,
+                                  env=e2e_lib.GIT_ENV).stdout.strip()
+        self.assertEqual(branches, "", f"worktree branch leaked: {branches}")
+        listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"],
+                                capture_output=True, text=True,
+                                env=e2e_lib.GIT_ENV).stdout
+        self.assertNotIn("worktrees/", listed, listed)
 
     def test_tdd_run_recovers_from_boundary_violation_via_revert_and_retry(self):
         # 7.5.3 regression guard: exercises the ACTUAL revert-and-retry LOOP

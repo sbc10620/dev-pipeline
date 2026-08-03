@@ -112,18 +112,45 @@ def _diff_paths(diff_text):
     return out
 
 
+def _finalize_worktree(driver_path, run_dir):
+    """states/done.md Step 2: rebase the run's branch onto its base, fast-forward
+    it into project_root, then tear the worktree down. Returns the two commands'
+    JSON. Only reached for a --worktree run; for a normal run finalize-worktree
+    reports `not_a_worktree_run` and cleanup-worktree no-ops."""
+    fproc, fj = _driver(driver_path, "finalize-worktree", "--run", run_dir)
+    if fproc.returncode != 0 or not fj:
+        raise PipelineError(f"finalize-worktree failed: {fproc.stdout}\n{fproc.stderr}")
+    if not fj.get("ok"):
+        raise PipelineError(f"finalize-worktree refused ({fj.get('reason')}): {fj.get('message')}")
+    cproc, cj = _driver(driver_path, "cleanup-worktree", "--run", run_dir)
+    if cproc.returncode != 0 or not cj:
+        raise PipelineError(f"cleanup-worktree failed: {cproc.stdout}\n{cproc.stderr}")
+    return fj, cj
+
+
 def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
-                         tdd_mode, max_steps=40):
+                         tdd_mode, max_steps=40, worktree=False):
     """Drive a run from init to done/failed, mirroring the SKILL. Returns a
-    summary dict. Raises PipelineError on a stage failure."""
+    summary dict. Raises PipelineError on a stage failure.
+
+    `worktree=True` adds `--worktree` to init and runs done.md Step 2 at the end,
+    so `finalize-worktree`/`cleanup-worktree` are exercised in a real pipeline
+    flow rather than only in unit tests — the gap the `worktree_path` bug
+    (a leaked checkout on every subdirectory-project run) lived in."""
     proj = pathlib.Path(project_root)
     driver_path = pathlib.Path(driver_path)
 
     args = ["init", "--plan", str(plan_path), "--config", str(config_path), "--project", str(proj)]
+    if worktree:
+        args.append("--worktree")
     iproc, init = _driver(driver_path, *args)
     if not init:
         raise PipelineError(f"init failed: {iproc.stdout}\n{iproc.stderr}")
     run_dir = init["run_dir"]
+    # Under --worktree every role edits, and every bookkeeping command operates
+    # on, the isolated checkout — not project_root. The driver resolves this from
+    # the run itself, so the harness only needs it for its own assertions.
+    work_root = pathlib.Path(init.get("work_root") or proj)
 
     trace = ["init"]
     boundary = []
@@ -209,15 +236,21 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
         raise PipelineError(f"exceeded {max_steps} steps without terminating (trace={trace})")
 
     commit, stage_failures = _done_commit(driver_path, run_dir) if state == "done" else (None, [])
+    finalize, cleanup = (None, None)
+    if state == "done" and worktree:
+        finalize, cleanup = _finalize_worktree(driver_path, run_dir)
     _, st = _driver(driver_path, "status", "--run", run_dir)
     return {
         "final_state": state,
         "trace": trace,
         "run_dir": run_dir,
+        "work_root": str(work_root),
         "iterations": (st or {}).get("iterations"),
         "boundary": boundary,
         "review_diff_paths": review_diff_paths,
         "review_diff_had_new_file": review_diff_had_new_file,
         "commit": commit,
         "stage_failures": stage_failures,
+        "finalize": finalize,
+        "cleanup": cleanup,
     }
