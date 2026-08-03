@@ -4830,6 +4830,31 @@ class TestPrepareReviewDiff(GitBookkeepingTestCase):
         self.assertFalse(j["has_head"])
         self.assertIn("new file", out.read_text(encoding="utf-8"))
 
+    def test_leaves_index_entries_outside_the_manifest_untouched(self):
+        """Deriving the removal set from the WHOLE index rather than from the
+        paths this command added empties the user's index — every tracked path
+        not in the manifest gets force-removed, while `index_restored` still
+        reports true."""
+        p = self.started_git(files={"src/untouched.py": "u\n",
+                                    "docs/readme.md": "d\n"})
+        before = self.g(p, "ls-files", "-s").stdout
+        self.assertIn("untouched.py", before)
+        (p.project / "src" / "new.py").write_text("n\n", encoding="utf-8")
+        self._manifest(p, ["src/new.py"])
+        j = self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
+        self.assertTrue(j["index_restored"], j)
+        self.assertEqual(self.g(p, "ls-files", "-s").stdout, before,
+                         "index entries outside the manifest were removed")
+        self.assertEqual(self.g(p, "status", "--porcelain").stdout.count("D "), 0)
+
+    def test_a_non_canonical_manifest_spelling_does_not_delete_the_entry(self):
+        p = self.started_git(files={"src/other.py": "o\n"})
+        before = self.g(p, "ls-files", "-s", "--", "src/other.py").stdout
+        self._manifest(p, ["./src/other.py"])
+        j = self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
+        self.assertTrue(j["index_restored"], j)
+        self.assertEqual(self.g(p, "ls-files", "-s", "--", "src/other.py").stdout, before)
+
     def test_default_output_path_comes_from_the_landing_echo(self):
         # Not re-derived from the iteration counters, which only coincide with the
         # echoed changes_diff while the run sits in `review`.
@@ -5125,7 +5150,25 @@ class TestCommitManifestHardening(GitBookkeepingTestCase):
         self.g(p, "add", "user_mid_run.py")
         self._manifest(p, [])
         j = self.commit(p)
-        self.assertIn("sub/user_mid_run.py", j["unstaged_during_run"])
+        # work_root-relative, matching `staged`/`excluded`/`failed` in the same
+        # payload — a state file has to be able to correlate them.
+        self.assertEqual(j["unstaged_during_run"], ["user_mid_run.py"], j)
+
+    def test_a_manifest_line_that_normalizes_to_dot_is_refused(self):
+        """`src/..` normalizes to `.`, which has no `..` and resolves inside
+        work_root — and `git add -A -- .` then stages the ENTIRE tree, defeating
+        every per-line exclusion at once (plan.md, .dev-pipeline/, secrets)."""
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "x.py").write_text("x\n", encoding="utf-8")
+        (p.project / "secret.env").write_text("TOKEN=1\n", encoding="utf-8")
+        self._manifest(p, ["src/x.py", "src/.."])
+        j = self.commit(p)
+        self.assertEqual(j["staged"], ["src/x.py"], j)
+        self.assertTrue(any(f["path"] == "src/.." and "refused" in f["error"]
+                            for f in j["failed"]), j["failed"])
+        committed = self.g(p, "show", "--name-only", "--format=", "HEAD").stdout.split()
+        self.assertEqual(committed, ["sub/src/x.py"], committed)
 
     def test_a_conflicted_index_entry_survives_capture_and_restore(self):
         # Keying the capture by path alone collapses stages 1/2/3 into one, so a
@@ -5146,13 +5189,23 @@ class TestCommitManifestHardening(GitBookkeepingTestCase):
         rg("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "mine")
         rg("merge", "other")                 # leaves an unmerged, 3-stage entry
         stages_before = self.g(p, "ls-files", "-u").stdout
+        stages_all_before = self.g(p, "ls-files", "-s", "--", "c.txt").stdout
         self.assertTrue(stages_before.strip(), "fixture wrong: no conflict staged")
 
         self.snapshot(p)
         self._manifest(p, [])
         self.commit(p)
-        self.assertEqual(self.g(p, "ls-files", "-u").stdout, stages_before,
+        # Assert on `ls-files -s`, NOT `-u`: `-u` excludes stage 0, so it stays
+        # green when the restore leaves the pipeline's stage-0 entry alongside
+        # stages 1/2/3 — a four-entry index that `git write-tree` refuses.
+        self.assertEqual(self.g(p, "ls-files", "-s", "--", "c.txt").stdout,
+                         stages_all_before,
                          "the user's conflicted index entry was rewritten")
+        self.assertEqual(self.g(p, "ls-files", "-u").stdout, stages_before)
+        wt = self.g(p, "write-tree")
+        self.assertNotEqual(wt.returncode, 0,
+                            "fixture wrong: an unmerged index must still refuse write-tree")
+        self.assertIn("unmerged", (wt.stderr + wt.stdout).lower())
 
     def test_no_capture_is_taken_at_a_later_authoring_stage(self):
         # A run created before 7.10.0 reaches its Nth authoring stage with no
@@ -5171,6 +5224,87 @@ class TestCommitManifestHardening(GitBookkeepingTestCase):
         self.snapshot(p, "--force")
         self.assertFalse(cap.exists(),
                          "captured a polluted index at a later authoring stage")
+
+    def test_no_capture_at_a_second_authoring_stage_reached_at_iteration_zero(self):
+        """The `red_test → implementation` shape: no counter bumps, so the
+        iteration is still 0 — yet the pipeline has already `git add -A`'d at the
+        earlier authoring stage. Guarding on the iteration alone lets a polluted
+        capture through here, which commit-manifest then restores into the user's
+        index as if it were their own staging."""
+        p = self.started_git()
+        self.snapshot(p)
+        cap = p.run_dir / "index-baseline.txt"
+        cap.unlink()                                  # simulate a pre-7.10.0 run
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        # A prior authoring stage is recorded in history; iteration stays "0".
+        st.setdefault("history", []).append({"state": "test_implementation",
+                                             "ts": "2026-01-01T00:00:00Z",
+                                             "outcome": "authored"})
+        st["state"] = "implementation"
+        (p.run_dir / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        self.snapshot(p, "--force")
+        self.assertFalse(cap.exists(),
+                         "captured at the SECOND authoring stage (iteration 0)")
+
+
+class TestRestoreIndex(GitBookkeepingTestCase):
+    """states/failed.md's index restore — a path no e2e run reaches."""
+
+    def restore(self, p):
+        r = run_driver("restore-index", "--run", str(p.run_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def test_clears_the_pipeline_staging_a_failed_run_leaves_behind(self):
+        p = self.started_git(files={"src/mine.py": "committed\n"})
+        (p.project / "src" / "mine.py").write_text("USER_STAGED\n", encoding="utf-8")
+        self.g(p, "add", "src/mine.py")
+        self.snapshot(p)
+        (p.project / ".pytest_cache").mkdir(exist_ok=True)
+        (p.project / ".pytest_cache" / "junk").write_text("c\n", encoding="utf-8")
+        self.snapshot(p, "--force")
+        self.assertTrue(self.g(p, "ls-files", "--", ".pytest_cache").stdout.strip())
+
+        j = self.restore(p)
+        self.assertTrue(j["ok"] and j["restored"], j)
+        staged = self.g(p, "diff", "--cached", "--name-only").stdout.split()
+        self.assertEqual([s for s in staged if "pytest_cache" in s], [], staged)
+        self.assertEqual(self.staged_content(p, "src/mine.py"), "USER_STAGED\n")
+
+    def test_a_second_call_leaves_the_users_later_staging_alone(self):
+        # states/failed.md is re-read verbatim on every `driver resume` into
+        # `failed`, so this runs again — and replaying the capture would rewind
+        # whatever the user staged in the meantime.
+        p = self.started_git()
+        self.snapshot(p)
+        self.restore(p)
+        (p.project / "mywork.py").write_text("w\n", encoding="utf-8")
+        self.g(p, "add", "mywork.py")
+        j = self.restore(p)
+        self.assertTrue(j["ok"])
+        self.assertFalse(j["restored"])
+        self.assertEqual(j["reason"], "already_restored")
+        self.assertIn("sub/mywork.py", self.g(p, "diff", "--cached", "--name-only").stdout)
+
+    def test_no_capture_is_reported_not_an_error(self):
+        p = self.started_git()
+        j = self.restore(p)
+        self.assertTrue(j["ok"])
+        self.assertFalse(j["restored"])
+        self.assertEqual(j["reason"], "no_capture")
+
+    def test_does_not_blame_the_user_for_the_pipelines_own_staging(self):
+        # `unstaged_during_run` is what done.md/failed.md tell the user is
+        # "most likely theirs" — so the run's own artifacts must be filtered out
+        # or the warning fires on every run and gets ignored.
+        p = self.started_git()
+        self.snapshot(p)
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "impl.py").write_text("i\n", encoding="utf-8")
+        self.snapshot(p, "--force")
+        j = self.restore(p)
+        self.assertEqual([x for x in j["unstaged_during_run"] if ".dev-pipeline" in x],
+                         [], j["unstaged_during_run"])
 
 
 class TestFinalizeWorktree(GitBookkeepingTestCase):
@@ -5412,6 +5546,23 @@ class TestSyncSkillMirror(unittest.TestCase):
             ["git", "-C", str(self.root), "diff", "--cached", "--name-only"],
             capture_output=True, text=True).stdout.split()
         self.assertIn("secret.env", staged, "the user's staged entry was consumed")
+
+    def test_commit_works_when_the_claude_mirror_is_gitignored(self):
+        # `.claude/` is commonly gitignored (install.sh only ever gitignores
+        # `.dev-pipeline/`). The mirror then exists on disk but has no index
+        # entry, and passing it as a pathspec makes both the probe and the
+        # commit fail outright — breaking self-evolution permanently.
+        self._init_git()
+        (self.root / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+        self.sync("--create")
+        j = self.sync("--commit", "self-evolution: tweak")
+        self.assertTrue(j["ok"], j)
+        self.assertTrue(j["committed"], j)
+        files = subprocess.run(
+            ["git", "-C", str(self.root), "show", "--name-only", "--format=", "HEAD"],
+            capture_output=True, text=True).stdout.split()
+        self.assertTrue(any(f.startswith(".agents/") for f in files), files)
+        self.assertFalse(any(f.startswith(".claude/") for f in files), files)
 
     def test_no_commit_when_only_unrelated_work_is_staged(self):
         # The `diff --cached --quiet` guard must be scoped too, or an unrelated

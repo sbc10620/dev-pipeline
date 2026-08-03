@@ -6,7 +6,10 @@ Read `halt_reason` (and any echoed context) from the `driver advance` output.
 ```bash
 python3 <driver_path> restore-index --run <run_dir>
 ```
-`ok: true`, `restored: false` means there was nothing to restore (a non-git project, or a run that never reached an authoring stage) — not an error. Relay any `unstaged_during_run` paths: those were staged after the run began, most likely by the user, and have been unstaged.
+Read the JSON:
+- `ok: true`, `restored: true` → done. Relay any `unstaged_during_run` paths: staged after the run began and now unstaged (the files themselves are untouched; the pipeline's own staging is already filtered out, so what remains is most likely the user's).
+- `ok: true`, `restored: false` → nothing to restore. `reason` says why: `not_a_git_repo`, `no_capture` (the run never reached an authoring stage), or `already_restored` (a previous pass through this state already did it — leaving the index alone is correct, since anything staged since is the user's). Not an error.
+- `ok: false`, `reason: "restore_failed"` → tell the user the index could not be fully restored and to inspect `git status` in the echoed `work_root`; the pipeline's staging may still be there. Continue reporting the failure below either way.
 
 **Worktree run (echoed `worktree_branch` is set):** do **not** merge or clean up. Unlike `done.md`, a failed run's worktree + branch are **preserved as-is** for debugging — the failure is likely visible in the worktree's own state (partial edits, a failing test run, etc.), and auto-discarding it would destroy that evidence. Tell the user where it lives (the echoed `work_root`) and how to remove it once they're done: `python3 <driver_path> cleanup-worktree --run <run_dir>` (safe — it only force-removes the worktree checkout and safe-deletes the branch if it's already merged elsewhere; it never merges anything itself).
 

@@ -9,6 +9,63 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.10.2] - 2026-08-03
+
+Fixes from an adversarial review of 7.10.1 — a release that was itself the product of
+an adversarial review. **Two of its four "fixes" were regressions strictly worse than the
+bugs they replaced**, both provable by A/B against 7.10.0. The pattern is the same one
+7.5.2 and 7.5.3 recorded: a narrow, correct construct was replaced with a broader one
+that changed the *set* being operated on.
+
+**Fixed (regressions introduced by 7.10.1).**
+- **`prepare-review-diff` emptied the user's index.** Deriving the force-remove set as
+  "the whole index minus the manifest targets" removed every tracked path *not* in the
+  manifest — while still reporting `index_restored: true`. It now re-probes only the paths
+  its own `add -N` touched, which also keeps the non-canonical-spelling fix that motivated
+  the change.
+- **A single `src/..` manifest line committed the entire tree.** Routing the `..` check
+  through `posixpath.normpath` was backwards: `normpath("src/..")` is `"."`, which contains
+  no `..`, resolves inside `work_root`, and reaches `git add -A -- .` — bypassing every
+  per-line exclusion (`plan.md`, `.dev-pipeline/`, secrets) at once. Both the raw and the
+  normalized form are now checked, and a path normalizing to `work_root` itself is refused.
+
+**Fixed (defects 7.10.1 claimed to have fixed but did not).**
+- **The conflicted-index round trip still corrupted the index.** Keying the capture by
+  `(path, stage)` fixed the stream but not the removal set, so the pipeline's stage-0 entry
+  survived alongside stages 1/2/3 — a four-entry index that `git write-tree` refuses, i.e.
+  the user could no longer commit. A path whose stage set changed is now force-removed
+  before the restore. Its regression test asserted on `git ls-files -u`, which *excludes
+  stage 0* and was green against the corruption; it now asserts on `ls-files -s`.
+- **The capture gate was off by one.** `history` records the state being *left*, so the
+  first authoring stage has zero prior authoring entries, not one — allowing `<= 1` still
+  admitted the first `implementation` reached via `red_test → implementation` (no counter
+  bump, so iteration is still 0), which is exactly the polluted-capture case it exists to
+  block. The existing test was satisfied by the iteration half alone and never exercised
+  the history clause.
+- **`sync-skill-mirror --commit` broke outright when `.claude/` is gitignored** (common;
+  `install.sh` only gitignores `.dev-pipeline/`). Passing a pathspec git does not know
+  fails the whole commit, so self-evolution stopped working permanently for such a project.
+  Each tree is now added separately and only tracked ones are passed as pathspecs.
+- **`restore-index` ignored the `index-baseline.consumed` marker** introduced two functions
+  away for the same hazard. `states/failed.md` is re-read verbatim on every `resume` into
+  `failed`, so a second call reverted whatever the user had staged since.
+- **`unstaged_during_run` blamed the user for the pipeline's own staging.** It listed the
+  run's artifacts and the files just committed on *every* run, under prose reading "most
+  likely staged by you" — training the user to ignore the one case it exists for. It is now
+  filtered to what is plausibly the user's, and reported in the same work_root-relative
+  namespace as the rest of the payload rather than repository-root-relative.
+- The consumed marker is written only when the restore actually succeeded (writing it after
+  a failure made a later retry report a restore that never happened), and a `commit_failed`
+  reports `hooks_run: true` — a rejecting hook is precisely what ran.
+
+**Added.**
+- `--worktree` is exercised end-to-end for the first time (`run_pipeline_to_done(worktree=True)`),
+  in the **subdirectory layout**. Both matter: `finalize-worktree`/`cleanup-worktree` had
+  never run in a pipeline flow, and with repo root == project root the test cannot fail —
+  verified by reverting the `worktree_path` fix, where the repo-root version still passes.
+- Tests for `restore-index` (previously untested) and for each regression above; every one
+  verified to fail when its fix is reverted.
+
 ## [7.10.1] - 2026-08-03
 
 Fixes from an adversarial review of 7.9.0/7.10.0's **shipped diff** (the third such
