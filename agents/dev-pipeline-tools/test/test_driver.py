@@ -5042,6 +5042,137 @@ class TestCommitManifest(GitBookkeepingTestCase):
         self.assertIn("Co-Authored-By: Model X <noreply@dev-pipeline.local>", body)
 
 
+class TestCommitManifestHardening(GitBookkeepingTestCase):
+    """Regressions from the adversarial review of the shipped 7.10.0 diff."""
+
+    def _manifest(self, p, paths):
+        (p.run_dir / "changed-manifest.txt").write_text(
+            "".join(f"{x}\n" for x in paths), encoding="utf-8")
+
+    def commit(self, p, message="run", *extra):
+        r = run_driver("commit-manifest", "--run", str(p.run_dir),
+                       "--message", message, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.json
+
+    def test_a_second_call_does_not_corrupt_the_index(self):
+        """states/resume.md documents re-entering `done` as safe.
+
+        On the second call nothing stages, so the old code skipped the
+        post-commit refresh while STILL rewinding the index to a baseline taken
+        before the run's own commit existed — manufacturing a staged deletion of
+        the pipeline's own output and reverting the user's staged content.
+        """
+        p = self.started_git(files={"src/keep.py": "K0\n"})
+        self.snapshot(p)
+        (p.project / "src" / "impl.py").write_text("IMPL\n", encoding="utf-8")
+        self._manifest(p, ["src/impl.py"])
+        first = self.commit(p)
+        self.assertIsNotNone(first["commit"])
+
+        # The user then does their own work on top of the finished run.
+        (p.project / "src" / "keep.py").write_text("K-USER\n", encoding="utf-8")
+        self.g(p, "add", "src/keep.py")
+        (p.project / "mine.py").write_text("mine\n", encoding="utf-8")
+        self.g(p, "add", "mine.py")
+
+        second = self.commit(p)
+        self.assertIsNone(second["commit"])
+        status = self.g(p, "status", "--porcelain").stdout
+        self.assertNotIn("D  sub/src/impl.py", status,
+                         f"phantom staged deletion of the pipeline's own output:\n{status}")
+        self.assertTrue((p.project / "src" / "impl.py").exists())
+        self.assertEqual(self.staged_content(p, "src/keep.py"), "K-USER\n")
+
+    def test_a_failed_commit_still_restores_the_index(self):
+        # `git commit` is used precisely so hooks/gpgsign apply — which makes a
+        # commit failure reachable. The old code returned from inside the try and
+        # left the whole `git add -A` staging in the user's index.
+        p = self.started_git()
+        self.snapshot(p)
+        hooks = pathlib.Path(self.g(p, "rev-parse", "--git-path", "hooks").stdout.strip())
+        if not hooks.is_absolute():
+            hooks = p.work_root / hooks
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["reason"], "commit_failed")
+        # The full payload shape must still be present for done.md to route on.
+        for key in ("commit", "manifest_present", "all_paths_failed",
+                    "preexisting_staged", "index_restored", "staged"):
+            self.assertIn(key, j)
+        staged = self.g(p, "diff", "--cached", "--name-only").stdout.split()
+        self.assertEqual([s for s in staged if ".dev-pipeline" in s or "plan.md" in s], [],
+                         f"pipeline staging left behind after a failed commit: {staged}")
+
+    def test_a_non_canonical_manifest_spelling_cannot_smuggle_plan_md(self):
+        p = self.started_git()
+        self._manifest(p, ["./plan.md", "./.dev-pipeline/state.json"])
+        j = self.commit(p)
+        self.assertEqual(sorted(j["excluded"]), ["./.dev-pipeline/state.json", "./plan.md"])
+        self.assertIsNone(j["commit"])
+
+    def test_reports_paths_the_user_staged_during_the_run(self):
+        p = self.started_git()
+        self.snapshot(p)
+        (p.project / "user_mid_run.py").write_text("x\n", encoding="utf-8")
+        self.g(p, "add", "user_mid_run.py")
+        self._manifest(p, [])
+        j = self.commit(p)
+        self.assertIn("sub/user_mid_run.py", j["unstaged_during_run"])
+
+    def test_a_conflicted_index_entry_survives_capture_and_restore(self):
+        # Keying the capture by path alone collapses stages 1/2/3 into one, so a
+        # user with a merge in progress had their conflict rewritten.
+        p = self.started_git(files={"c.txt": "base\n"})
+
+        def rg(*args):
+            return subprocess.run(["git", "-C", str(p.repo_root), *args],
+                                  capture_output=True, text=True)
+
+        rg("checkout", "-q", "-b", "other")
+        (p.project / "c.txt").write_text("other\n", encoding="utf-8")
+        rg("add", "-A")
+        rg("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "other")
+        rg("checkout", "-q", "-")
+        (p.project / "c.txt").write_text("mine\n", encoding="utf-8")
+        rg("add", "-A")
+        rg("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "mine")
+        rg("merge", "other")                 # leaves an unmerged, 3-stage entry
+        stages_before = self.g(p, "ls-files", "-u").stdout
+        self.assertTrue(stages_before.strip(), "fixture wrong: no conflict staged")
+
+        self.snapshot(p)
+        self._manifest(p, [])
+        self.commit(p)
+        self.assertEqual(self.g(p, "ls-files", "-u").stdout, stages_before,
+                         "the user's conflicted index entry was rewritten")
+
+    def test_no_capture_is_taken_at_a_later_authoring_stage(self):
+        # A run created before 7.10.0 reaches its Nth authoring stage with no
+        # capture and an index the pipeline has already `add -A`'d. Capturing
+        # there would record the pipeline's junk as the user's index.
+        p = self.started_git()
+        self.snapshot(p)
+        cap = p.run_dir / "index-baseline.txt"
+        self.assertTrue(cap.exists())
+        cap.unlink()                                  # simulate a pre-7.10.0 run
+        (p.project / "junk.log").write_text("x\n", encoding="utf-8")
+        # Move to a later iteration, as a retry would.
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        st["iterations"]["test"] = 1
+        (p.run_dir / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        self.snapshot(p, "--force")
+        self.assertFalse(cap.exists(),
+                         "captured a polluted index at a later authoring stage")
+
+
 class TestFinalizeWorktree(GitBookkeepingTestCase):
     """The one command that writes to project_root's real checkout."""
 
@@ -5138,6 +5269,35 @@ class TestFinalizeWorktree(GitBookkeepingTestCase):
         self.assertTrue(j["ok"])
         self.assertEqual(j["reason"], "not_a_worktree_run")
 
+    def test_cleanup_removes_the_checkout_in_a_subdirectory_project(self):
+        # `git worktree remove` takes the CHECKOUT ROOT; work_root is a directory
+        # inside it for this layout, so passing work_root gets "is not a working
+        # tree" and the checkout + branch leaked on every run.
+        p = self.worktree_run()
+        self.wt_commit(p)
+        self.assertTrue(self.finalize(p)["ok"])
+        r = run_driver("cleanup-worktree", "--run", str(p.run_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.json["worktree_removed"], r.json)
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertFalse(pathlib.Path(st["worktree_path"]).exists())
+
+    def test_rename_in_project_root_is_reported_whole(self):
+        # -z porcelain emits a rename's SOURCE as its own prefix-less record; a
+        # length heuristic mistakes it for a status record and reports it chopped.
+        p = self.worktree_run()
+        self.wt_commit(p)
+        (p.project / "docs").mkdir(parents=True, exist_ok=True)
+        (p.project / "docs" / "oldname_long.md").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "-c", "user.email=t@e.com",
+                        "-c", "user.name=T", "commit", "-qm", "docs"], check=True)
+        subprocess.run(["git", "-C", str(p.project), "mv",
+                        "docs/oldname_long.md", "docs/newname.md"], check=True)
+        j = self.finalize(p)
+        self.assertEqual(j["reason"], "project_root_dirty")
+        self.assertEqual(j["dirty_paths"], ["sub/docs/newname.md"], j["dirty_paths"])
+
     def test_dirty_check_ignores_the_runs_own_artifacts(self):
         # .dev-pipeline/ is gitignored only when bootstrap-config/apply-config
         # wrote that entry. With a hand-written config the worktree checkout
@@ -5218,10 +5378,13 @@ class TestSyncSkillMirror(unittest.TestCase):
         self.assertFalse(self.mirror.is_symlink())
         self.assertEqual((self.mirror / "SKILL.md").read_text(encoding="utf-8"), "v1\n")
 
-    def test_commit_stages_both_trees(self):
+    def _init_git(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@e.com"], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.name", "T"], check=True)
+
+    def test_commit_stages_both_trees(self):
+        self._init_git()
         self.sync("--create")
         j = self.sync("--commit", "self-evolution: tweak")
         self.assertTrue(j["committed"], j)
@@ -5230,6 +5393,38 @@ class TestSyncSkillMirror(unittest.TestCase):
             capture_output=True, text=True).stdout.split()
         self.assertTrue(any(f.startswith(".agents/") for f in files), files)
         self.assertTrue(any(f.startswith(".claude/") for f in files), files)
+
+    def test_commit_does_not_sweep_up_unrelated_staged_work(self):
+        # A bare `git commit -m` commits the WHOLE index. Self-evolution runs
+        # after a finished run — exactly when the user may have staged work.
+        self._init_git()
+        self.sync("--create")
+        (self.root / "secret.env").write_text("TOKEN=1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "secret.env"], check=True)
+        (self.src / "SKILL.md").write_text("v2\n", encoding="utf-8")
+        j = self.sync("--commit", "self-evolution: tweak")
+        self.assertTrue(j["committed"], j)
+        files = subprocess.run(
+            ["git", "-C", str(self.root), "show", "--name-only", "--format=", "HEAD"],
+            capture_output=True, text=True).stdout.split()
+        self.assertNotIn("secret.env", files, f"swept up unrelated staged work: {files}")
+        staged = subprocess.run(
+            ["git", "-C", str(self.root), "diff", "--cached", "--name-only"],
+            capture_output=True, text=True).stdout.split()
+        self.assertIn("secret.env", staged, "the user's staged entry was consumed")
+
+    def test_no_commit_when_only_unrelated_work_is_staged(self):
+        # The `diff --cached --quiet` guard must be scoped too, or an unrelated
+        # staged path alone triggers an empty "self-evolution" commit.
+        self._init_git()
+        self.sync("--create")
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.email=t@e.com",
+                        "-c", "user.name=T", "commit", "-qm", "initial"], check=True)
+        (self.root / "unrelated.txt").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "unrelated.txt"], check=True)
+        j = self.sync("--commit", "self-evolution: nothing")
+        self.assertFalse(j["committed"], j)
 
 
 class TestFindProject(unittest.TestCase):

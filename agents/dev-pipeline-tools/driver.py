@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import shutil
@@ -45,7 +46,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.10.0"
+__version__ = "7.10.1"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -1021,6 +1022,7 @@ def cmd_init(args) -> None:
     # I/O error — every rid-independent precondition was already checked above.
     worktree_branch = None
     worktree_base_ref = None
+    worktree_path = None
     work_root = project_dir
     wt_path = None
     success = False
@@ -1051,6 +1053,11 @@ def cmd_init(args) -> None:
             except ValueError:
                 rel = pathlib.Path(".")
             work_root = wt_path if str(rel) == "." else wt_path / rel
+            # Recorded separately from work_root: `git worktree remove` takes the
+            # CHECKOUT ROOT, and for the subdir layout work_root is a directory
+            # inside it — passing that gets "is not a working tree", so cleanup
+            # could never remove the checkout (it leaked on every run).
+            worktree_path = str(wt_path)
 
         # latest symlink
         if latest_link.is_symlink() or latest_link.exists():
@@ -1080,6 +1087,10 @@ def cmd_init(args) -> None:
             # worktree_base_ref are None for a non-worktree run.
             "work_root": str(work_root),
             "worktree_branch": worktree_branch,
+            # The worktree CHECKOUT ROOT. work_root is a subdirectory of it when
+            # project_dir is a strict subdirectory of the repo, and only this one
+            # is a valid argument to `git worktree remove`.
+            "worktree_path": worktree_path,
             "worktree_base_ref": worktree_base_ref,
             "tdd_mode": tdd_mode,
             # 7.7.0: frozen at init, like tdd_mode/work_root — .get(False) elsewhere
@@ -1935,7 +1946,13 @@ def cmd_cleanup_worktree(args) -> None:
         emit({"ok": True, "cleaned": False, "reason": "not a worktree run"})
         return
 
-    wt_path = pathlib.Path(work_root)
+    # `git worktree remove` takes the CHECKOUT ROOT. When project_dir is a strict
+    # subdirectory of the repo, work_root is a directory INSIDE that checkout and
+    # git answers "is not a working tree" — so the checkout and branch leaked on
+    # every such run. `worktree_path` is recorded at init for exactly this;
+    # `.get(work_root)` keeps a pre-7.10.0 run (where the two coincide, or the
+    # subdir case was already broken) working unchanged.
+    wt_path = pathlib.Path(state.get("worktree_path") or work_root)
     worktree_removed = False
     if wt_path.exists():
         # The `test` stage runs with cwd=work_root, so build/test caches routinely
@@ -2614,6 +2631,25 @@ def _compute_delta(work_root: pathlib.Path, tree: "str | None") -> "tuple[list[s
     return sorted(merged), False
 
 
+def _chunked(items: list, size: int) -> "list[list]":
+    """Split a pathspec list so a large manifest cannot blow the argv limit."""
+    return [items[i:i + size] for i in range(0, len(items), size)] or []
+
+
+def _normalize_manifest_path(p: str) -> str:
+    """Collapse `./`, `a/./b` and redundant separators so an exclusion or
+    containment test cannot be defeated by spelling.
+
+    The manifest is written by record-changes but AGENTS.md is explicit that it is
+    "a path list an orchestrator may have edited" — a `./plan.md` line otherwise
+    slips past an exact-equality exclusion, and `./.dev-pipeline/x` only failed to
+    slip past the artifact regex by luck (its `(^|/)` happened to match the `./`).
+    Note posixpath.normpath keeps a leading `..`, which is what the containment
+    check needs to see.
+    """
+    return posixpath.normpath(p.strip())
+
+
 def _manifest_lines(run_dir: pathlib.Path) -> list:
     m = run_dir / "changed-manifest.txt"
     if not m.exists():
@@ -2678,8 +2714,20 @@ def cmd_snapshot_baseline(args) -> None:
     # Write-once, and NOT refreshed by --force: the first capture of a run is the
     # only one taken before the pipeline had touched the index. A later capture
     # would already contain the pipeline's own staging.
+    #
+    # `capture_eligible` is why "absent" alone is not enough. A run created before
+    # 7.10.0 reaches its Nth authoring stage with no capture AND an index this
+    # command has already `git add -A`'d — capturing there would record the
+    # pipeline's own junk as "what the user had staged" and commit-manifest would
+    # faithfully restore it. Only the very first authoring stage of a run can have
+    # a clean capture; anything later leaves it absent so commit-manifest takes
+    # its documented pre-7.10.0 clearing fallback.
     index_baseline = run_dir / "index-baseline.txt"
-    if not index_baseline.exists():
+    first_stage = (state.get("history") or [{}])
+    capture_eligible = cur_iter == "0" and len(
+        [h for h in first_stage if h.get("state") in ("implementation",
+                                                      "test_implementation")]) <= 1
+    if not index_baseline.exists() and capture_eligible:
         # --full-name so the records are in the namespace `update-index
         # --index-info` reads them back in (repository-root-relative), not
         # ls-files' default work_root-relative output.
@@ -2776,11 +2824,11 @@ def _containment_error(work_root: pathlib.Path, p: str) -> "str | None":
     have edited. matches_test_paths is pure string matching, so it happily
     classifies '../../etc/x' as out-of-bounds and hands it over as `violating`.
     """
-    if not p or p.strip() != p.strip("\0"):
+    if not p or not p.strip() or "\0" in p:
         return "empty or malformed path"
     if pathlib.PurePosixPath(p).is_absolute() or os.path.isabs(p):
         return "absolute path"
-    if ".." in pathlib.PurePosixPath(p).parts:
+    if ".." in pathlib.PurePosixPath(_normalize_manifest_path(p)).parts:
         return "path escapes work_root via '..'"
     try:
         # resolve() follows symlinks, so a symlinked path aimed outside work_root
@@ -2989,15 +3037,22 @@ def cmd_prepare_review_diff(args) -> None:
         diff_rc = d.returncode
     finally:
         restore_lines = [rec for rec in pre_entries]
-        remove_paths = [p for p in added if p not in had_entry]
+        # Derive what to remove from the index ITSELF, not from the raw manifest
+        # strings: a non-canonical spelling (`./src/x.py`) misses `had_entry`,
+        # and the force-remove runs AFTER the --index-info restore, so it would
+        # delete the very entry it had just restored.
+        post = {full for (full, _st) in _index_records(work_root)}
+        remove_paths = sorted(post - {full for (full, _st) in
+                                      _parse_index_records("\0".join(pre_entries))})
         if restore_lines:
             proc = subprocess.run(
                 ["git", "-C", str(work_root), "update-index", "-z", "--index-info"],
                 input="\0".join(restore_lines) + "\0", capture_output=True, text=True)
             if proc.returncode != 0:
                 index_restored = False
-        for p in remove_paths:
-            if _git(work_root, "update-index", "--force-remove", "--", p).returncode != 0:
+        for full in remove_paths:
+            rel = full[len(prefix):] if prefix and full.startswith(prefix) else full
+            if _git(work_root, "update-index", "--force-remove", "--", rel).returncode != 0:
                 index_restored = False
 
     emit({"ok": diff_rc == 0, "diff_path": str(out_path),
@@ -3007,8 +3062,29 @@ def cmd_prepare_review_diff(args) -> None:
           "fallback_used": not manifest})
 
 
-def _index_records(work_root: pathlib.Path) -> "dict[str, str]":
-    """The index entries under work_root, keyed by repository-root-relative path.
+def _parse_index_records(text: str) -> "dict[tuple, str]":
+    """Parse `ls-files -s -z` output, keyed by (path, stage).
+
+    Keying by path ALONE silently collapses a conflicted entry — git emits stages
+    1/2/3 for the same path during an unresolved merge, and a dict keyed by path
+    keeps only the last, so a capture/restore round trip would rewrite the user's
+    conflict as a lone stage-3 entry.
+    """
+    out = {}
+    for rec in text.split("\0"):
+        if not rec:
+            continue
+        meta, _, full = rec.partition("\t")
+        if not full:
+            continue
+        parts = meta.split()
+        stage = parts[2] if len(parts) > 2 else "0"
+        out[(full, stage)] = rec
+    return out
+
+
+def _index_records(work_root: pathlib.Path) -> "dict[tuple, str]":
+    """The index entries under work_root, keyed by (repo-root-relative path, stage).
 
     `--full-name` puts the records in the namespace `update-index --index-info`
     reads them back in. Without a pathspec, `ls-files` lists only entries under
@@ -3016,22 +3092,19 @@ def _index_records(work_root: pathlib.Path) -> "dict[str, str]":
     a larger repository.
     """
     r = _git(work_root, "ls-files", "-s", "-z", "--full-name")
-    out = {}
-    if r.returncode == 0:
-        for rec in r.stdout.split("\0"):
-            if not rec:
-                continue
-            _, _, full = rec.partition("\t")
-            if full:
-                out[full] = rec
-    return out
+    return _parse_index_records(r.stdout) if r.returncode == 0 else {}
 
 
-def _restore_index_to(work_root: pathlib.Path, want: "dict[str, str]") -> bool:
+def _restore_index_to(work_root: pathlib.Path,
+                      want: "dict[tuple, str]") -> "tuple[bool, list]":
     """Make the index under work_root hold exactly `want` (as from _index_records).
 
-    Entries present now but absent from `want` are force-removed. Note the
-    namespace split this has to straddle: the `--index-info` STREAM is read
+    Returns (ok, dropped) where `dropped` is the repo-root-relative paths that
+    were present but not in `want` — i.e. entries staged after the capture, most
+    likely by the USER while the run was in flight. The caller reports them; they
+    used to disappear silently.
+
+    Note the namespace split this straddles: the `--index-info` STREAM is read
     repository-root-relative, while `--force-remove`'s pathspec is
     work_root-relative (both verified against real git).
     """
@@ -3043,11 +3116,12 @@ def _restore_index_to(work_root: pathlib.Path, want: "dict[str, str]") -> bool:
                     stdin="\0".join(want.values()) + "\0")
         if proc.returncode != 0:
             ok = False
-    for full in sorted(set(have) - set(want)):
+    dropped = sorted({full for (full, _st) in have} - {full for (full, _st) in want})
+    for full in dropped:
         rel = full[len(prefix):] if prefix and full.startswith(prefix) else full
         if _git(work_root, "update-index", "--force-remove", "--", rel).returncode != 0:
             ok = False
-    return ok
+    return ok, dropped
 
 
 def cmd_commit_manifest(args) -> None:
@@ -3109,9 +3183,14 @@ def cmd_commit_manifest(args) -> None:
         except ValueError:
             plan_rel = None
 
+    plan_rel_norm = _normalize_manifest_path(plan_rel) if plan_rel else None
     targets, excluded, failed = [], [], []
     for p in manifest:
-        if _DEV_PIPELINE_RE.search(p) or (plan_rel and p == plan_rel):
+        # Normalise before every test: `./plan.md` and `./.dev-pipeline/x` would
+        # otherwise walk straight past an exact-equality exclusion.
+        norm = _normalize_manifest_path(p)
+        if _DEV_PIPELINE_RE.search(norm) or norm.startswith(".dev-pipeline/") \
+                or (plan_rel_norm and norm == plan_rel_norm):
             excluded.append(p)
             continue
         # The manifest is a path list an orchestrator may have edited, and 7.4.0
@@ -3122,20 +3201,15 @@ def cmd_commit_manifest(args) -> None:
         if err:
             failed.append({"path": p, "error": f"refused: {err}"})
             continue
-        targets.append(p)
+        targets.append(norm)
 
     captured = run_dir / "index-baseline.txt"
     baseline_records = {}
     if captured.exists():
-        for rec in captured.read_text(encoding="utf-8").split("\0"):
-            if not rec:
-                continue
-            _, _, full = rec.partition("\t")
-            if full:
-                baseline_records[full] = rec
+        baseline_records = _parse_index_records(captured.read_text(encoding="utf-8"))
     prefix = _git_prefix(work_root)
     baseline_rel = {(full[len(prefix):] if prefix and full.startswith(prefix) else full)
-                    for full in baseline_records}
+                    for (full, _st) in baseline_records}
     # A path the user had staged that the pipeline is also committing: their
     # staged content survives nowhere. Narrower than the blanket reset this
     # replaces, but still a silent loss unless done.md reports it.
@@ -3148,12 +3222,52 @@ def cmd_commit_manifest(args) -> None:
     env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
 
     staged, commit_sha = [], None
+    index_restored, unstaged_during_run = True, []
+
+    consumed = run_dir / "index-baseline.consumed"
+
+    def restore_real_index():
+        """Put the user's index back — ONCE per run, on every exit path.
+
+        Every path matters because `git commit` (chosen over commit-tree so hooks
+        and gpgsign still apply) can fail, and returning early there would leave
+        the whole `git add -A` staging behind — worse than the blanket reset this
+        replaced.
+
+        Once matters because the capture is "the index as the user left it BEFORE
+        the run". Replaying it on a re-entry (states/resume.md documents landing
+        in `done` twice as safe) rewinds whatever the user has staged since the
+        run finished, and re-stages a deletion of the pipeline's own committed
+        output. After the first restore the marker makes this a genuine no-op.
+        """
+        nonlocal index_restored, unstaged_during_run
+        if consumed.exists():
+            return
+        if captured.exists():
+            index_restored, unstaged_during_run = _restore_index_to(work_root,
+                                                                    baseline_records)
+        else:
+            # A run created before 7.10.0 has no capture. Fall back to the old
+            # behaviour rather than leaving the baseline junk staged.
+            index_restored = _git(work_root, "reset", "-q").returncode == 0
+        _write_text_atomic(consumed, now_iso() + "\n")
+
+    def fail(reason, message):
+        restore_real_index()
+        emit({"ok": False, "git": True, "reason": reason, "message": message,
+              "commit": None, "staged": staged, "failed": failed,
+              "excluded": excluded, "preexisting_staged": preexisting_staged,
+              "unstaged_during_run": unstaged_during_run,
+              "manifest_present": manifest_present,
+              "all_paths_failed": bool(manifest) and not staged,
+              "hooks_run": False, "index_restored": index_restored,
+              "index_baseline_present": captured.exists()})
+
     try:
         if has_head:
             rt = _git(work_root, "read-tree", "HEAD", env=env)
             if rt.returncode != 0:
-                emit({"ok": False, "git": True, "reason": "read_tree_failed",
-                      "message": (rt.stderr or rt.stdout).strip()})
+                fail("read_tree_failed", (rt.stderr or rt.stdout).strip())
                 return
         if manifest_present:
             for p in targets:
@@ -3183,34 +3297,63 @@ def cmd_commit_manifest(args) -> None:
                         "user.email=noreply@dev-pipeline.local"]
             c = _git(work_root, *cmd, "commit", "-m", message, env=env)
             if c.returncode != 0:
-                emit({"ok": False, "git": True, "reason": "commit_failed",
-                      "message": (c.stderr or c.stdout).strip(), "staged": staged,
-                      "failed": failed, "excluded": excluded})
+                fail("commit_failed", (c.stderr or c.stdout).strip())
                 return
             commit_sha = _git(work_root, "rev-parse", "HEAD").stdout.strip()
     finally:
         if tmp_index.exists():
             tmp_index.unlink()
 
-    # Restore the user's index, then bring the committed paths up to the new HEAD
-    # so `git status` is clean for them (without this they show as staged
-    # deletions/modifications against the commit that just landed).
-    if captured.exists():
-        index_restored = _restore_index_to(work_root, baseline_records)
-    else:
-        # A run created before 7.10.0 has no capture. Fall back to the old
-        # behaviour rather than leaving the baseline junk staged.
-        index_restored = _git(work_root, "reset", "-q").returncode == 0
+    restore_real_index()
+    # Bring the paths THIS call committed up to the new HEAD, so `git status` is
+    # clean for them (otherwise they read as staged deletions/modifications
+    # against the commit that just landed). Only when a commit actually happened
+    # — on a no-op re-entry there is nothing to reconcile and the user's own
+    # staging must be left alone.
     if commit_sha and staged:
-        _git(work_root, "reset", "-q", "--", *staged)
+        for chunk in _chunked(staged, 200):
+            _git(work_root, "reset", "-q", "--", *chunk)
 
     emit({"ok": True, "git": True, "commit": commit_sha, "staged": staged,
           "failed": failed, "excluded": excluded,
           "preexisting_staged": preexisting_staged,
+          "unstaged_during_run": unstaged_during_run,
           "manifest_present": manifest_present,
           "all_paths_failed": bool(manifest) and not staged,
           "hooks_run": True, "index_restored": index_restored,
           "index_baseline_present": captured.exists(), "reason": None})
+
+
+def cmd_restore_index(args) -> None:
+    """Put the user's index back without committing anything.
+
+    `commit-manifest` does this as its last act, so the `done` path is covered.
+    A `failed` run never commits, so without this the authoring stages'
+    `git add -A` staging is left behind permanently — and the NEXT run's
+    `snapshot-baseline` would then capture the pipeline's own junk as "the index
+    as the user left it", quietly poisoning the capture/restore symmetry for
+    every later run in that project.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    work_root = _run_work_root(run_dir)
+    captured = run_dir / "index-baseline.txt"
+
+    if not _is_git_repo(work_root) or not captured.exists():
+        emit({"ok": True, "restored": False, "index_restored": True,
+              "unstaged_during_run": [],
+              "reason": "not_a_git_repo" if not _is_git_repo(work_root) else "no_capture",
+              "message": "Nothing to restore (no git repository, or this run never "
+                         "reached an authoring stage)."})
+        return
+
+    records = _parse_index_records(captured.read_text(encoding="utf-8"))
+    ok, dropped = _restore_index_to(work_root, records)
+    emit({"ok": ok, "restored": True, "index_restored": ok,
+          "unstaged_during_run": dropped, "reason": None,
+          "message": "Index restored to the state captured before this run's first "
+                     "authoring stage."})
 
 
 _SKILL_REL = "skills/dev-pipeline"
@@ -3298,14 +3441,21 @@ def cmd_sync_skill_mirror(args) -> None:
     committed, commit_sha = False, None
     if args.commit:
         if _is_git_repo(project_root):
-            _git(project_root, "add", "--", f".agents/{_SKILL_REL}")
-            _git(project_root, "add", "--", f".claude/{_SKILL_REL}")
-            if _git(project_root, "diff", "--cached", "--quiet").returncode != 0:
+            # EVERY git call here is scoped to the two skill trees by pathspec.
+            # A bare `git diff --cached --quiet` is repo-wide and a bare
+            # `git commit -m` commits the WHOLE index — so an unscoped version
+            # sweeps up anything the user had staged, which is exactly what
+            # commit-manifest goes to a temporary index to avoid. Self-evolution
+            # runs after a finished run, i.e. precisely when the user is likely
+            # to have their own work staged.
+            trees = [f".agents/{_SKILL_REL}", f".claude/{_SKILL_REL}"]
+            _git(project_root, "add", "--", *trees)
+            if _git(project_root, "diff", "--cached", "--quiet", "--", *trees).returncode != 0:
                 cmd = []
                 if _git(project_root, "var", "GIT_COMMITTER_IDENT").returncode != 0:
                     cmd += ["-c", "user.name=dev-pipeline", "-c",
                             "user.email=noreply@dev-pipeline.local"]
-                c = _git(project_root, *cmd, "commit", "-m", args.commit)
+                c = _git(project_root, *cmd, "commit", "-m", args.commit, "--", *trees)
                 if c.returncode != 0:
                     emit({"ok": False, "reason": "commit_failed", "mirrored": True,
                           "mirror_existed": mirror_existed,
@@ -3338,11 +3488,24 @@ def _tracked_dirty_paths(root: pathlib.Path) -> list:
     """
     r = _git(root, "status", "--porcelain", "--untracked-files=no", "-z")
     paths = []
-    for rec in r.stdout.split("\0"):
-        # -z porcelain v1: "XY <path>", and a rename adds a NUL-separated source
-        # entry which has no status prefix — skipping short records covers it.
-        if len(rec) > 3 and not _DEV_PIPELINE_RE.search(rec[3:]):
-            paths.append(rec[3:])
+    records = r.stdout.split("\0")
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if len(rec) <= 3:
+            continue
+        status, path = rec[:2], rec[3:]
+        # -z porcelain v1: a rename/copy emits the destination record followed by
+        # the SOURCE path as its own NUL-separated record with NO status prefix.
+        # Consume it explicitly — a length heuristic mistakes any source path
+        # longer than 3 characters for a status record and reports it chopped
+        # (turning `.dev-pipeline/x` into `v-pipeline/x`, which then defeats the
+        # artifact exclusion and blocks the merge permanently).
+        if status[0] in ("R", "C") or status[1] in ("R", "C"):
+            i += 1
+        if not _DEV_PIPELINE_RE.search(path) and not path.startswith(".dev-pipeline/"):
+            paths.append(path)
     return paths
 
 
@@ -3459,8 +3622,11 @@ def cmd_finalize_worktree(args) -> None:
 
     # [5] Only now discard untracked leftovers (test-stage caches). Before the
     # checks above this would destroy the very evidence a failure asks you to look
-    # at. Scoped to work_root's subtree by git itself.
-    _git(work_root, "clean", "-xdf")
+    # at. `clean` is subtree-scoped, so run it at the CHECKOUT ROOT — leftovers
+    # elsewhere in the worktree (reachable when work_root is a subdirectory) can
+    # still make the rebase fail with "untracked working tree files would be
+    # overwritten". Still confined to the disposable worktree either way.
+    _git(pathlib.Path(state.get("worktree_path") or str(work_root)), "clean", "-xdf")
 
     # [6] Replay onto the base's live tip (the worktree shares project_root's
     # object database, so no fetch is needed).
@@ -4318,19 +4484,23 @@ def cmd_review_plan(args) -> None:
     }
     save_json(review_dir / "stage-input.json", stage_input)
 
-    # The focus is now snapshotted into stage-input.json and the assembled prompt,
-    # so the caller's scratch file has served its purpose. states/plan_review.md
-    # used to tell the orchestrator to `rm` it — the last orchestrator-executed
-    # file removal in the skill. Deleting it here is safe precisely because the
-    # content is already preserved above.
+    # Delete the caller's scratch only AFTER the runner has had it. states/
+    # plan_review.md used to tell the orchestrator to `rm` it — the last
+    # orchestrator-executed file removal in the skill. Doing it before the
+    # dispatch would leave the user re-drafting the focus by hand after an
+    # `all_runners_failed`, so cmd_run_stage goes first; the content is already
+    # preserved in stage-input.json and the assembled prompt either way.
+    cmd_run_stage(argparse.Namespace(run=str(review_dir), role="plan_reviewer",
+                                     stage_input="stage-input.json"))
+    # Deliberately AFTER the dispatch, and not in a `finally`: a run-stage that
+    # dies leaves the scratch where the caller put it. Even when the runners all
+    # fail, the focus itself is recoverable from <review_dir>/stage-input.json and
+    # the assembled prompt, so nothing is lost by disposing of the copy.
     if getattr(args, "consume_focus_file", False) and getattr(args, "focus_file", None):
         try:
             pathlib.Path(args.focus_file).unlink(missing_ok=True)
         except OSError:
             pass   # non-fatal: it is a gitignored scratch file
-
-    cmd_run_stage(argparse.Namespace(run=str(review_dir), role="plan_reviewer",
-                                      stage_input="stage-input.json"))
 
 
 # ---------------------------------------------------------------------------
@@ -4432,7 +4602,8 @@ DRIVER CLI
   collect-delta       Compute this turn's delta into a file   [--out <path>] [--subtract-manifest]
   repair-boundary     (TDD) revert a role's boundary violations (refuses on no_match)
   prepare-review-diff Write the reviewer's change diff, restoring the index afterwards   [--out <path>]
-  commit-manifest     Commit only pipeline-produced files, via a temp index (user's index untouched)
+  commit-manifest     Commit only pipeline-produced files, via a temp index (staging never hits the user's)
+  restore-index       Put the user's index back without committing (states/failed.md)
   finalize-worktree   Rebase a --worktree run's branch and fast-forward it back (classifies failures)
   sync-skill-mirror   Re-sync .agents/ skill into the .claude/ copy   [--create] [--commit <msg>]
   find-project        Walk up for .dev-pipeline/dev-pipeline.config.json   [--from <dir>]
@@ -4587,6 +4758,9 @@ def main() -> None:
                       help="value for a Co-Authored-By trailer, e.g. "
                            "\"<model> <noreply@dev-pipeline.local>\"")
 
+    p_ri = sub.add_parser("restore-index")
+    p_ri.add_argument("--run", required=True)
+
     p_fw = sub.add_parser("finalize-worktree")
     p_fw.add_argument("--run", required=True)
 
@@ -4655,6 +4829,7 @@ def main() -> None:
         "repair-boundary":  cmd_repair_boundary,
         "prepare-review-diff": cmd_prepare_review_diff,
         "commit-manifest":  cmd_commit_manifest,
+        "restore-index":    cmd_restore_index,
         "finalize-worktree": cmd_finalize_worktree,
         "sync-skill-mirror": cmd_sync_skill_mirror,
         "find-project":     cmd_find_project,

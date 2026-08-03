@@ -131,6 +131,12 @@ python3 agents/dev-pipeline-tools/driver.py sync-skill-mirror --project <project
 # Walk up for a project's .dev-pipeline/dev-pipeline.config.json (SKILL Step 0).
 python3 agents/dev-pipeline-tools/driver.py find-project [--from <dir>]
 
+# Put the user's index back without committing (states/failed.md). commit-manifest
+# does this on the `done` path; a failed run never commits, so without it the
+# authoring stages' `git add -A` staging would be left behind — and the NEXT run's
+# capture would then record the pipeline's own junk as "the user's index".
+python3 agents/dev-pipeline-tools/driver.py restore-index --run <run_dir>
+
 # Print version
 python3 agents/dev-pipeline-tools/driver.py --version
 
@@ -235,7 +241,7 @@ Every **headless** LLM role (`test_implementor`, `implementor`, `tester`, `revie
 >
 > **Blast radius (7.9.0, widened in 7.10.0).** The driver is no longer only a decider plus one executor. In `work_root`: `repair-boundary` deletes files, `prepare-review-diff` mutates the index, `commit-manifest` commits. In **`project_root`** — the user's real checkout — `finalize-worktree` runs `git merge --ff-only`, and `sync-skill-mirror` replaces the `.claude/` skill tree. Before 7.9.0 the driver's git writes were confined to the worktree lifecycle and everything else was the orchestrator's shell. All of it is deterministic and unit-tested (which is the point — the shell it replaces was neither), but treat both roots as genuinely writable by the driver now.
 >
-> The constraints that keep this narrow, each enforced in code: `repair-boundary` acts only on paths a boundary verdict already flagged, refuses the `no_match` verdict, refuses any path that is absolute / contains `..` / resolves outside `work_root`, and deletes only on a confirmed absence from the baseline tree. `commit-manifest` applies that same containment check to every manifest line and stages through a throwaway index, so the user's own index is never written to. `finalize-worktree` uses **`--ff-only` and nothing else** (git refuses anything that is not a fast-forward, so it cannot create a merge commit or a conflict in `project_root`), runs `rebase`/`clean -xdf` only inside the disposable worktree, stops at the first failure, and never runs `rebase --abort`/`--continue` on its own — the user may already be resolving.
+> The constraints that keep this narrow, each enforced in code: `repair-boundary` acts only on paths a boundary verdict already flagged, refuses the `no_match` verdict, refuses any path that is absolute / contains `..` / resolves outside `work_root`, and deletes only on a confirmed absence from the baseline tree. `commit-manifest` applies that same containment check to every manifest line and *stages* through a throwaway index — but it does write the real index afterwards, once: it restores the set `snapshot-baseline` captured before the run's first authoring stage, and reconciles the paths it committed. That restore is marked consumed so a second landing in `done` is a true no-op rather than a rewind of whatever the user has staged since. `finalize-worktree` uses **`--ff-only` and nothing else** (git refuses anything that is not a fast-forward, so it cannot create a merge commit or a conflict in `project_root`), runs `rebase`/`clean -xdf` only inside the disposable worktree, stops at the first failure, and never runs `rebase --abort`/`--continue` on its own — the user may already be resolving.
 
 ### Change manifest (commit/review scope)
 
@@ -341,7 +347,9 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 ├── attempts.md          # failure log appended by `advance` on every test_implementation/test/review retry; passed to authors
 ├── changed-manifest.txt # files the authoring agents produced (record-changes); commit + review diff use only these
 ├── baseline.json        # (7.9.0) current authoring stage's baseline: {tree, prefix, state, iteration, created_at}; written by snapshot-baseline, read by collect-delta/repair-boundary
-├── index-baseline.txt   # (7.10.0) the index as the USER left it, captured ONCE before the first authoring stage's `git add -A` (write-once; --force does not refresh it). commit-manifest restores this, which is the only way to tell a user-staged entry from one the baseline staged
+├── index-baseline.txt   # (7.10.0) the index as the USER left it, captured ONCE before the FIRST authoring stage's `git add -A` (write-once; --force does not refresh it, and a later stage never takes it — a capture there would record the pipeline's own staging). Keyed by (path, stage) on read, so a conflicted entry survives the round trip. commit-manifest/restore-index restore this
+├── index-baseline.consumed  # (7.10.0) written once the restore has happened, so a second `done` (states/resume.md documents that as safe) does not rewind what the user staged after the run
+├── worktree_path        # (7.10.0, in state.json not a file) the worktree CHECKOUT ROOT — `git worktree remove` needs it, and work_root is a subdirectory of it when project_root is a repo subdirectory
 ├── baseline-tree.txt    # (7.5.1) the same tree hash in plain text; still written for hand recovery and for runs created before baseline.json existed (the second fallback tier). Validated with cat-file -t before use (7.5.3)
 ├── last-advance.json    # the most recent advance's full landing echo; `driver resume` replays it to continue an interrupted run
 ├── config.snapshot.json

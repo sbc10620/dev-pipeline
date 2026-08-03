@@ -9,6 +9,72 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.10.1] - 2026-08-03
+
+Fixes from an adversarial review of 7.9.0/7.10.0's **shipped diff** (the third such
+review in this series to find real defects in code that had already passed a plan
+review). Every one of these falsified a guarantee stated in AGENTS.md or a commit
+message.
+
+**Fixed.**
+- **`sync-skill-mirror --commit` committed the user's entire staged index.** Its
+  `git add` was scoped to the two skill trees but the `git diff --cached --quiet` probe
+  and the `git commit -m` were not — and a bare `git commit` commits everything staged.
+  Self-evolution runs right after a finished run, precisely when a user is likely to have
+  their own work staged. Both are now pathspec-scoped. This is the same class of bug
+  `commit-manifest` uses a temporary index to avoid, reintroduced two functions away.
+- **`commit-manifest` corrupted the index on a second call.** `states/resume.md`
+  documents re-entering `done` as safe. On re-entry nothing stages, so no commit
+  happened — but the index was still rewound to a capture taken *before the run's own
+  commit existed*, producing a **staged deletion of the pipeline's own output** and
+  reverting anything the user had staged since. The restore now happens once per run
+  (marked by `index-baseline.consumed`) and the post-commit reconciliation only runs when
+  that call actually committed.
+- **Every `commit-manifest` failure path skipped the index restore.** A `pre-commit`
+  hook or a `commit.gpgsign` failure — both reachable *because* the design deliberately
+  uses `git commit` rather than `commit-tree` — returned early and left the authoring
+  stages' whole `git add -A` staging in the user's index, worse than the blanket reset it
+  replaced. Failures now restore and emit the full payload shape, and `states/done.md`
+  has an `ok: false` route.
+- **`cleanup-worktree` could never remove the checkout when `project_root` is a
+  repository subdirectory.** `git worktree remove` takes the checkout ROOT, while
+  `work_root` is a directory inside it for that layout — git answered "is not a working
+  tree" and the worktree and branch leaked on every run, so `--worktree` never completed
+  end to end there. `init` now records `worktree_path` and cleanup uses it.
+- **A conflicted index entry was rewritten by capture/restore.** Both parsers keyed on
+  path alone, collapsing git's stages 1/2/3 into a lone stage-3 entry, so a user with a
+  merge in progress had their conflict silently mangled. Records are keyed by
+  `(path, stage)`.
+- **`./plan.md` in the manifest bypassed the never-commit guarantee** (exact string
+  equality against a normalized path). Manifest lines are normalized before the exclusion
+  and containment tests.
+- **`prepare-review-diff` could delete a pre-existing index entry.** The force-remove set
+  was derived from the raw manifest strings, so a non-canonical spelling missed the
+  "did this entry already exist" check — and the removal runs after the restore, deleting
+  what it had just restored. It is now derived from the index itself.
+- **A staged rename made `finalize-worktree` report a chopped path.** `-z` porcelain emits
+  a rename's source as a prefix-less record; the length heuristic mistook it for a status
+  record. At the repository root the same chop turned `.dev-pipeline/x` into
+  `v-pipeline/x`, defeating the artifact exclusion and blocking the merge permanently.
+- **A run created before 7.10.0 got a polluted index capture.** The capture fired whenever
+  the file was absent, including at a later authoring stage where the pipeline had already
+  staged everything — the opposite of the documented compatibility behaviour. It is now
+  gated to a run's first authoring stage.
+- `_containment_error`'s malformed-path check rejected whitespace-padded paths while
+  never detecting an embedded NUL; `finalize-worktree`'s `git clean -xdf` runs at the
+  worktree root (it is subtree-scoped, so leftovers elsewhere could still break the
+  rebase); `--consume-focus-file` deletes the scratch after the runner has had it, not
+  before; pathspec lists are chunked so a large manifest cannot hit `E2BIG`.
+
+**Added.**
+- `driver restore-index --run <run_dir>` — puts the user's index back without committing.
+  `states/failed.md` now calls it: a failed run never commits, so the authoring stages'
+  staging was left behind permanently, and the *next* run's capture would then record the
+  pipeline's own junk as "the index as the user left it".
+- `unstaged_during_run` in `commit-manifest`/`restore-index` output — paths staged after
+  the run began (most likely by the user) that the restore unstaged. They used to vanish
+  with no report; `states/done.md` now warns about them.
+
 ## [7.10.0] - 2026-08-01
 
 Finishes what 7.9.0 started: `states/done.md`'s git work moves into the driver too.

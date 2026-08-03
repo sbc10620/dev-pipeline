@@ -2,6 +2,12 @@
 
 Read `halt_reason` (and any echoed context) from the `driver advance` output.
 
+**First, restore the user's index.** The authoring stages' `snapshot-baseline` stages the whole tree (`write-tree` needs a populated index) and nothing unstages it — on the `done` path `commit-manifest` puts it back, but a `failed` run has no commit, so without this the pipeline's staging (run artifacts, build/test caches, `plan.md`) is left in the user's index and the *next* run's capture would record it as "what the user had staged":
+```bash
+python3 <driver_path> restore-index --run <run_dir>
+```
+`ok: true`, `restored: false` means there was nothing to restore (a non-git project, or a run that never reached an authoring stage) — not an error. Relay any `unstaged_during_run` paths: those were staged after the run began, most likely by the user, and have been unstaged.
+
 **Worktree run (echoed `worktree_branch` is set):** do **not** merge or clean up. Unlike `done.md`, a failed run's worktree + branch are **preserved as-is** for debugging — the failure is likely visible in the worktree's own state (partial edits, a failing test run, etc.), and auto-discarding it would destroy that evidence. Tell the user where it lives (the echoed `work_root`) and how to remove it once they're done: `python3 <driver_path> cleanup-worktree --run <run_dir>` (safe — it only force-removes the worktree checkout and safe-deletes the branch if it's already merged elsewhere; it never merges anything itself).
 
 **`halt_reason: "environment"`**
