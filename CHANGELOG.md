@@ -9,6 +9,96 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.11.0] - 2026-08-03
+
+Token-cost work, in the two places a run actually spends: the orchestrator's context
+and the runner prompts. Plus one destructive-path bug found while reviewing the first.
+
+**Orchestrator turns.** Every authoring state fired `collect-delta` → `check-boundary`
+→ `record-changes` back-to-back, each taking nothing but `--run` and a path the driver
+had just written itself. A turn re-bills the whole conversation, so the sequence cost
+far more in tokens than the work it did.
+- **New `driver finish-authoring --run <run_dir> --role <role>`** does all three and
+  reports one JSON (`{delta, boundary, recorded, warnings, next_action}`). Saves 2 turns
+  per authoring stage — 4 on a TDD happy path, 6–10 with retries, out of roughly 32.
+  It also removes the orchestrator's opportunity to run them out of order or skip one,
+  which is the same argument that moved the git commands into the driver in 7.9.0/7.10.0.
+- It records **only when the boundary passed**, so the manifest still only ever sees a
+  post-repair delta, and it **never chains into `repair-boundary`** — that command
+  deletes files, and coupling a destructive action to a verdict computed in the same
+  breath is what the blast-radius note argues against. A violation returns
+  `next_action: "repair"` and the caller decides; `no_match` returns `"stop"`, since
+  `repair-boundary` refuses that reason outright.
+- The three standalone subcommands are unchanged. `states/resume.md` still calls
+  `check-boundary` alone, deliberately.
+
+**Orchestrator prose.** Global Rule 1 makes the orchestrator re-read
+`states/<next_state>.md` in full on every transition, and it all stays in context to be
+re-billed each turn. Measured, not estimated:
+
+| | before | after |
+|---|---:|---:|
+| TDD happy path (SKILL.md + 7 state files) | 92,757 B | 76,227 B (**−17.8%**) |
+| per test-failure retry | 14,238 B | 10,893 B (−23.5%) |
+| per review-failure retry | 21,889 B | 17,830 B (−18.5%) |
+| `SKILL.md` alone | 40,367 B | 35,019 B (−13.2%) |
+
+No rule was weakened. What moved:
+- `--help`'s usage text → `HELP.md`, read only when `--help` is passed.
+- The worktree merge procedure → `states/done-worktree.md`, read only when
+  `worktree_branch` is set. `done.md` 13,304 → 9,070 B.
+- Incident histories → `RATIONALE.md`, **not read at runtime**. The rules stay in
+  `SKILL.md`/`states/*.md`; the post-mortems that produced them are now in one place for
+  whoever edits those files. Version archaeology (`since 6.6.0`, `CHANGELOG 7.5.2/7.5.3`)
+  went with them.
+- The foreground/polling rule was one 4,275 B section in `SKILL.md` plus a ~750 B copy
+  pasted into six state files plus a restatement in five checklists. Now: one compressed
+  section and a one-line pointer.
+
+**Runner prompts.**
+- **A review-failure retry echoed the entire `findings` array** into the retry role's
+  user prompt — `assemble_prompt` renders it as one JSON line with every `body` and
+  `recommendation`, making it the largest inline payload of any echo, and most of it
+  advisory findings the role is not being asked to fix. It now echoes the **blocking**
+  findings only, capped at 8 — `blocking` was already computed one line above and simply
+  unused. Under verdict-based gating (`review_block_severity: null`) that is still the
+  whole set, so nothing is lost where there is no severity to filter on. The terminal
+  `report_failure` echo deliberately keeps everything: it is a report for a human.
+- **`attempts.md` grew without bound** while every authoring role is told to read it in
+  full on every retry — so retry N paid for all N−1 earlier test logs. Only the newest
+  entry keeps its raw log excerpt now; every entry's `failure_details` and label survive,
+  so `dp-implementor.md` Rule 13's "is this already recorded?" check still works.
+  Quadratic → linear.
+- **An oversized log excerpt is capped** (40 lines / 4,000 chars, tail kept). `dp-tester.md`
+  asks for ~30 lines and `test-result.schema.json` enforced no maximum.
+- `RUNNERS.md` gains a **§Cost** table right-sizing the model per role, and
+  `states/update_config.md` now recommends from it instead of "ask for a `model` where
+  relevant". The `tester` runs configured commands and reports exit codes, is invoked
+  more than any other role, and belongs on a small fast model; the reviewer does not —
+  a missed finding costs a whole iteration, which dwarfs the model price. `update_config.md`
+  also notes the context cost of each execution mode, which points the same way the
+  security argument already did: prefer `bash`.
+
+**Fixed — `repair-boundary` could delete a tracked file in `index` mode.** The function
+docstring claimed, for the whole function, that it never deletes on a `checkout` failure
+and only ever on a confirmed absence. The `tree` branch does that. The `index` branch —
+the degraded path taken when no baseline tree resolves — did the opposite: it deleted
+whenever `checkout` returned non-zero, which is the exact inference 7.5.2 and 7.5.3
+removed. A checkout can fail for reasons unrelated to the path being new (an index lock,
+an unmerged entry), and the file then went. It now probes the index
+(`ls-files --error-unmatch`) and reports a tracked path as `failed` instead. Narrow to
+reach — it needs an unusable baseline *and* an unusual git failure — but the loss is
+unrecoverable, so it is fixed. The existing test covered only the branch where `checkout`
+succeeds, and its comment asserted the branch "can only ever no-op".
+
+**New `driver stats --run <run_dir>`** reports per-stage assembled-prompt and runner-log
+sizes, `attempts.md`/contract/manifest sizes, and the transition count, so a cost change
+can be measured against a before/after run instead of argued about — the standard
+`RUNNERS.md` already holds itself to.
+
+**Testing.** 383 tests (was 366). Both the `repair-boundary` fix and the findings cap
+were verified by reverting them and confirming the named test fails.
+
 ## [7.10.3] - 2026-08-03
 
 Fixes from the fourth adversarial review in this series. 7.10.2 hardened the manifest

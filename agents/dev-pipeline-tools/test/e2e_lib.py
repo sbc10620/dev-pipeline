@@ -183,46 +183,43 @@ def run_pipeline_to_done(project_root, driver_path, plan_path, config_path,
 
             changed_file = pathlib.Path(iter_dir) / "changed-paths.txt"
 
-            def _current_delta():
-                """Step 4's delta, computed by the driver. The harness no longer
-                reimplements the baseline validation / tree-vs-index choice /
-                untracked union — it drives the same command the state files
-                do, so a bug there can no longer pass here (7.9.0)."""
-                cproc, cj = _driver(driver_path, "collect-delta", "--run", run_dir,
-                                    "--out", str(changed_file))
-                if cproc.returncode != 0 or not cj:
-                    raise PipelineError(f"collect-delta failed: {cproc.stdout}\n{cproc.stderr}")
-                return cj["changed"]
+            def _finish():
+                """Step 4: delta + boundary + manifest, the one call the state
+                files make. The harness no longer reimplements the baseline
+                validation / tree-vs-index choice / untracked union, nor the
+                order of the three — it drives the same command, so a bug there
+                can no longer pass here (7.9.0)."""
+                fproc, fj = _driver(driver_path, "finish-authoring", "--run", run_dir,
+                                    "--role", BOUNDARY_ROLE[role])
+                if fproc.returncode != 0 or not fj:
+                    raise PipelineError(f"finish-authoring failed: {fproc.stdout}\n{fproc.stderr}")
+                return fproc, fj
 
-            delta = _current_delta()
+            fproc, fj = _finish()
+            delta = fj["delta"]["changed"]
+
+            if fj["next_action"] == "repair":
+                # The state files' revert-and-retry: repair-boundary reverts each
+                # violating path (existence-check based, never a blind
+                # checkout-or-delete), then the role runs once more and the whole
+                # step is recomputed. `no_match` never lands here — it reports
+                # next_action "stop", because repair-boundary refuses it.
+                rbproc, rbj = _driver(driver_path, "repair-boundary", "--run", run_dir,
+                                      "--role", BOUNDARY_ROLE[role],
+                                      "--changed-file", str(changed_file))
+                if rbproc.returncode != 0 or not rbj or not rbj.get("ok"):
+                    raise PipelineError(f"repair-boundary failed: {rbproc.stdout}\n{rbproc.stderr}")
+                _run_stage(driver_path, run_dir, role, iter_dir)
+                fproc, fj = _finish()
+                delta = fj["delta"]["changed"]
 
             if state_tdd:                                # boundary check is TDD-only
-                bproc, bj = _driver(driver_path, "check-boundary", "--run", run_dir,
-                                    "--role", BOUNDARY_ROLE[role], "--changed-file", str(changed_file))
-                ok = bool(bj and bj.get("ok"))
-                if not ok and bj and bj.get("reason") in ("touched_tests", "out_of_bounds"):
-                    # The state files' revert-and-retry: repair-boundary reverts
-                    # each violating path (existence-check based, never a blind
-                    # checkout-or-delete), then the role runs once more and the
-                    # delta/boundary are recomputed. `no_match` is deliberately
-                    # NOT in the tuple above — repair-boundary refuses it, and so
-                    # do the state files.
-                    rbproc, rbj = _driver(driver_path, "repair-boundary", "--run", run_dir,
-                                          "--role", BOUNDARY_ROLE[role],
-                                          "--changed-file", str(changed_file))
-                    if rbproc.returncode != 0 or not rbj or not rbj.get("ok"):
-                        raise PipelineError(f"repair-boundary failed: {rbproc.stdout}\n{rbproc.stderr}")
-                    _run_stage(driver_path, run_dir, role, iter_dir)
-                    delta = _current_delta()
-                    bproc, bj = _driver(driver_path, "check-boundary", "--run", run_dir,
-                                        "--role", BOUNDARY_ROLE[role], "--changed-file", str(changed_file))
-                    ok = bool(bj and bj.get("ok"))
+                ok = bool(fj["boundary"] and fj["boundary"].get("ok"))
                 boundary.append({"role": role, "ok": ok, "changed": delta})
                 if not ok:
-                    raise PipelineError(f"boundary {role} failed: {bproc.stdout}")
-            rproc, _ = _driver(driver_path, "record-changes", "--run", run_dir, "--changed-file", str(changed_file))
-            if rproc.returncode != 0:
-                raise PipelineError(f"record-changes failed: {rproc.stdout}\n{rproc.stderr}")
+                    raise PipelineError(f"boundary {role} failed: {fproc.stdout}")
+            elif fj["next_action"] != "advance":
+                raise PipelineError(f"finish-authoring did not complete: {fproc.stdout}")
 
         elif role == "tester":
             _run_stage(driver_path, run_dir, "tester", iter_dir)

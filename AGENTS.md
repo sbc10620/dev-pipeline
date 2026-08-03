@@ -22,6 +22,16 @@ python3 agents/dev-pipeline-tools/driver.py validate-config --config <project>/.
 # Check state of a running pipeline
 python3 agents/dev-pipeline-tools/driver.py status --run <project>/.dev-pipeline/latest
 
+# (7.11.0) Report where a run spent its prompt bytes — per-stage assembled prompt and
+# runner-log sizes, attempts.md/contract/manifest sizes, and the transition count (the
+# orchestrator-side proxy, since every transition costs a state-file read). A runner's
+# own token spend is a separate process and is not visible here; this measures what the
+# driver writes and captures, so a cost change can be checked against a before/after run
+# instead of argued about. `stages` undercounts where two states share a role AND an
+# iteration dir (red_test and test both write tester-system.txt — the second overwrites
+# the first, so one row appears for two stages); the run-level totals are unaffected.
+python3 agents/dev-pipeline-tools/driver.py stats --run <run_dir>
+
 # Create a run from a plan.md (the whole plan body is the contract — no config header)
 python3 agents/dev-pipeline-tools/driver.py init --plan plan.md --config <project>/.dev-pipeline/dev-pipeline.config.json --project <project>
 
@@ -86,6 +96,16 @@ python3 agents/dev-pipeline-tools/driver.py check-boundary --run <run_dir> --rol
 # .dev-pipeline/); same --changed-file guidance as check-boundary above
 python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed src/a.py src/b.py
 python3 agents/dev-pipeline-tools/driver.py record-changes --run <run_dir> --changed-file <path>
+
+# (7.11.0) The three above, in ONE call — what every authoring state actually does:
+# collect-delta → check-boundary → record-changes, reported as one JSON
+# ({delta, boundary, recorded, warnings, next_action}). Each was a separate orchestrator
+# turn taking nothing but --run plus a path the driver had just written itself, and a
+# turn re-bills the whole conversation. Records only when the boundary passed, so the
+# manifest only ever sees a post-repair delta; `next_action` is `advance`, `repair`
+# (out_of_bounds/touched_tests) or `stop` (no_match). Deliberately never chains into
+# repair-boundary — that command deletes files, and the caller decides.
+python3 agents/dev-pipeline-tools/driver.py finish-authoring --run <run_dir> --role <implementation|test_implementation>
 
 # (7.9.0) The authoring/review git bookkeeping, owned by the driver instead of by
 # shell recipes in states/*.md. See "Change manifest" below for what each guarantees.
@@ -245,9 +265,9 @@ Every **headless** LLM role (`test_implementor`, `implementor`, `tester`, `revie
 
 ### Change manifest (commit/review scope)
 
-Each authoring state (`test_implementation`, `implementation`) computes its agent's delta `work_root`-relative (`git -C <work_root> diff <baseline-tree> --name-only --relative` + `ls-files --others`) and passes it to `driver record-changes`, which appends it (deduped, `.dev-pipeline/` excluded) to `<run_dir>/changed-manifest.txt`. `work_root` is `project_root` unless `--worktree` was used (see "Worktree isolation" below), in which case it's the isolated checkout — the manifest, commit, and review diff all operate there, never against `project_root`'s own working tree. The `done` commit stages **only** manifest paths (`git add -A -- <path>`, so deletions commit too) instead of `git add -A`; the `review` diff scopes to the same set. This keeps untracked junk *not produced by the authoring agents themselves* out of both without per-run `.gitignore` upkeep — build/test caches are generated in the separate `test` state (after the delta snapshot, before the next baseline), so they are absorbed and excluded; an artifact an authoring agent writes during its own turn would still be recorded. If the manifest is absent (run started by an older driver), `done` falls back to `git add -A` and warns. Note: a codex reviewer (if you configure one) discovers changes from the working tree itself (at `work_root`) and is **not** constrained by the manifest. Note also (since 2.3.0): the implementor build-checks its code, so its delta can include build artifacts — gitignored ones are excluded by `--exclude-standard`, but keep build output gitignored and outside `test_paths` so it neither pollutes the commit nor trips the boundary check.
+Each authoring state (`test_implementation`, `implementation`) computes its agent's delta `work_root`-relative (`git -C <work_root> diff <baseline-tree> --name-only --relative` + `ls-files --others`) and appends it (deduped, `.dev-pipeline/` excluded) to `<run_dir>/changed-manifest.txt`. **Since 7.11.0 the state files reach all of that through a single `driver finish-authoring --run <run_dir> --role <role>` call** rather than `collect-delta` → `check-boundary` → `record-changes` in sequence; the three standalone subcommands are unchanged and still used where the combined semantics do not apply (`states/resume.md` deliberately calls `check-boundary` alone, since a crashed role's authorship is ambiguous and must not be auto-reverted). `work_root` is `project_root` unless `--worktree` was used (see "Worktree isolation" below), in which case it's the isolated checkout — the manifest, commit, and review diff all operate there, never against `project_root`'s own working tree. The `done` commit stages **only** manifest paths (`git add -A -- <path>`, so deletions commit too) instead of `git add -A`; the `review` diff scopes to the same set. This keeps untracked junk *not produced by the authoring agents themselves* out of both without per-run `.gitignore` upkeep — build/test caches are generated in the separate `test` state (after the delta snapshot, before the next baseline), so they are absorbed and excluded; an artifact an authoring agent writes during its own turn would still be recorded. If the manifest is absent (run started by an older driver), `done` falls back to `git add -A` and warns. Note: a codex reviewer (if you configure one) discovers changes from the working tree itself (at `work_root`) and is **not** constrained by the manifest. Note also (since 2.3.0): the implementor build-checks its code, so its delta can include build artifacts — gitignored ones are excluded by `--exclude-standard`, but keep build output gitignored and outside `test_paths` so it neither pollutes the commit nor trips the boundary check.
 
-**The driver owns this choreography, not the state files (7.9.0, completed in 7.10.0).** Every git command described in the rest of this section runs inside `driver.py` — `snapshot-baseline`, `collect-delta`, `repair-boundary`, `prepare-review-diff`, and (7.10.0) `commit-manifest`, `finalize-worktree`, `sync-skill-mirror`, `find-project` — and the state files call them and read their JSON. **No `states/*.md` or `SKILL.md` bash block contains anything but a `python3 <driver_path> …` invocation any more.** Shell still appears in that prose in three deliberate forms, none of them executed by the orchestrator: recovery commands quoted *for the user* to run by hand, a command named in order to forbid it (`git rebase --abort`), and explanatory mentions (`git status`, `git gc`). Before 7.9.0 the same logic lived as shell recipes in `states/implementation.md`, `states/test_implementation.md`, `states/review.md` and `states/resume.md`, with `test/e2e_lib.py` holding a hand-maintained **Python mirror** of it for the deterministic suite. That arrangement meant the tested code and the executed code were different artifacts: the suite proved the *procedure* correct while every incident in this area (7.4.0, 7.5.1, 7.5.2, 7.5.3) came from the orchestrator *misreading the prose*. The mirror is deleted; the harness now drives the same subcommands the orchestrator does.
+**The driver owns this choreography, not the state files (7.9.0, completed in 7.10.0).** Every git command described in the rest of this section runs inside `driver.py` — `snapshot-baseline`, `collect-delta`, `repair-boundary`, `prepare-review-diff`, (7.10.0) `commit-manifest`, `finalize-worktree`, `sync-skill-mirror`, `find-project`, and (7.11.0) `finish-authoring` — and the state files call them and read their JSON. **No `states/*.md` or `SKILL.md` bash block contains anything but a `python3 <driver_path> …` invocation any more.** Shell still appears in that prose in three deliberate forms, none of them executed by the orchestrator: recovery commands quoted *for the user* to run by hand, a command named in order to forbid it (`git rebase --abort`), and explanatory mentions (`git status`, `git gc`). Before 7.9.0 the same logic lived as shell recipes in `states/implementation.md`, `states/test_implementation.md`, `states/review.md` and `states/resume.md`, with `test/e2e_lib.py` holding a hand-maintained **Python mirror** of it for the deterministic suite. That arrangement meant the tested code and the executed code were different artifacts: the suite proved the *procedure* correct while every incident in this area (7.4.0, 7.5.1, 7.5.2, 7.5.3) came from the orchestrator *misreading the prose*. The mirror is deleted; the harness now drives the same subcommands the orchestrator does.
 
 Two consequences worth stating plainly, because they widen what the driver does:
 
@@ -324,7 +344,10 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
 | `agents/skills/dev-pipeline/agents/dp-reviewer.md` | Reviewer runner — fully read-only (reviews test code too, never runs it); runner order set in `config.runners.reviewer` |
 | `agents/skills/dev-pipeline/agents/dp-plan-reviewer.md` | Plan reviewer runner — fully read-only, adversarially reviews a `plan.md` spec (never the diff — there is no code yet); standalone, invoked via `/dev-pipeline --plan-review`, never automatically; `runner` order set in `config.runners.plan_reviewer` (opt-in, absent by default) |
 | `agents/skills/dev-pipeline/SKILL.md` | Thin orchestrator — Global Rules, Step 0, Run Context, state→file index |
+| `agents/skills/dev-pipeline/HELP.md` | `--help` usage text. Split out of SKILL.md (7.11.0) because it is needed on exactly one invocation path, and SKILL.md is loaded on every one |
+| `agents/skills/dev-pipeline/RATIONALE.md` | Why the orchestrator rules are what they are — the incident histories behind them (7.11.0). **Not read at runtime**; for whoever edits SKILL.md/`states/*.md` |
 | `agents/skills/dev-pipeline/states/<state>.md` | Per-state procedure (progressive disclosure); SKILL reads `states/<next_state>.md` after each `advance` |
+| `agents/skills/dev-pipeline/states/done-worktree.md` | `done`'s worktree rebase/fast-forward/teardown, split out (7.11.0) so a non-worktree run never loads it; `done.md` [Step 2] points here only when `worktree_branch` is set |
 | `agents/skills/dev-pipeline/states/plan_review.md` | `--plan-review` orchestration — standalone, not part of the state machine; one-time scoped runner setup, per-invocation `focus` re-tailoring, `driver review-plan`, report, stop |
 | `install.sh` | Installs the skill (incl. `states/` + role prompts under `agents/`) + `driver.py` + `schemas/` + `config.example.json` + `RUNNERS.md` into the canonical `<project>/.agents/skills/dev-pipeline/`, adds a real `.claude/skills/` copy (Claude Code) + a `.clinerules/workflows/` pointer (Cline), and updates .gitignore. Does NOT seed the config — the skill bootstraps it on first run. |
 
@@ -358,7 +381,7 @@ After editing, skim a sibling file side-by-side and confirm headings, step forma
     ├── review-result.json
     ├── implementor-result.json        # required (6.6.0+): implementor's status (implemented|blocked) + concern, alongside its code delta
     ├── test_implementor-result.json   # required (6.6.0+): same, for the test author (TDD only) — shares implementor-result.schema.json
-    ├── changed-paths.txt              # (7.9.0) this turn's delta, written by collect-delta; the --changed-file input to check-boundary/repair-boundary/record-changes
+    ├── changed-paths.txt              # (7.9.0) this turn's delta, written by collect-delta (or by finish-authoring, which wraps it); the --changed-file input to check-boundary/repair-boundary/record-changes
     ├── resume-remainder.txt           # (7.9.0) resume re-entry only: collect-delta --subtract-manifest --out, i.e. the interrupted stage's unrecorded output. A separate path deliberately — the authoring state's own Step 4 overwrites changed-paths.txt
     ├── changes.diff                   # the reviewer's change diff (prepare-review-diff); path comes from the advance echo
     └── <role>-runner.log              # a bash runner's combined stdout+stderr, streamed live (6.2.0); see RUNNERS.md
@@ -406,7 +429,8 @@ way the SKILL does), and use the standard library only — no LLM/codex invoked:
   real files, JSON roles `cat` a canned result), covering the TDD and legacy flows. Since
   7.9.0 `e2e_lib.py` **drives the driver's own subcommands** for the git choreography rather
   than reimplementing them, so it can no longer drift from what the state files do; when you
-  change a state file's *step sequence*, update it to match.
+  change a state file's *step sequence*, update it to match. (Since 7.11.0 its authoring
+  branch calls `finish-authoring`, the same single call the state files make.)
 
   One caveat this creates: the harness now both computes and asserts the delta, so
   `boundary[].changed` is no longer independent evidence.

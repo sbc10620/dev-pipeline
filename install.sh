@@ -16,6 +16,8 @@ Installs dev-pipeline once and wires it up for multiple agent hosts.
 Canonical install (the open Agent Skills standard — read natively by Codex,
 Gemini CLI, Cursor, Kiro, OpenCode, …):
   .agents/skills/dev-pipeline/SKILL.md
+  .agents/skills/dev-pipeline/HELP.md                (usage text, read only on --help)
+  .agents/skills/dev-pipeline/RATIONALE.md           (why the rules are what they are; not read at runtime)
   .agents/skills/dev-pipeline/states/                (per-state orchestration files)
   .agents/skills/dev-pipeline/agents/dp-*.md         (LLM-agnostic role prompts)
   .agents/skills/dev-pipeline/driver.py
@@ -95,12 +97,21 @@ for f in dp-planner.md dp-implementor.md dp-test-implementor.md dp-tester.md dp-
   echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/agents/${f}"
 done
 
-# Copy skill
-cp "${SOURCE_SKILL}/SKILL.md" "${SKILLS_DST}/SKILL.md"
-echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/SKILL.md"
+# Copy skill + its companion top-level docs. HELP.md is read only on --help and
+# RATIONALE.md only when someone edits the rules, so both live outside SKILL.md,
+# which is loaded on every single invocation.
+for f in SKILL HELP RATIONALE; do
+  src="${SOURCE_SKILL}/${f}.md"
+  if [[ ! -f "$src" ]]; then
+    echo "[dev-pipeline] ERROR: Source file not found: ${src}"
+    exit 1
+  fi
+  cp "${src}" "${SKILLS_DST}/${f}.md"
+  echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/${f}.md"
+done
 
 # Copy per-state orchestration files (the SKILL reads states/<state>.md per transition)
-for f in resume update_config planning plan_review init test_implementation red_test implementation test review done failed; do
+for f in resume update_config planning plan_review init test_implementation red_test implementation test review done done-worktree failed; do
   src="${SOURCE_SKILL}/states/${f}.md"
   if [[ ! -f "$src" ]]; then
     echo "[dev-pipeline] ERROR: Source file not found: ${src}"
@@ -108,7 +119,7 @@ for f in resume update_config planning plan_review init test_implementation red_
   fi
   cp "${src}" "${SKILLS_DST}/states/${f}.md"
 done
-echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/states/ (12 files)"
+echo "[dev-pipeline] Copied: .agents/skills/dev-pipeline/states/ (13 files)"
 
 # Copy driver script (must be co-located with schemas for standalone operation)
 cp "${SOURCE_TOOLS}/driver.py" "${SKILLS_DST}/driver.py"

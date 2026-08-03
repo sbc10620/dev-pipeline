@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.10.3"
+__version__ = "7.11.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -1186,16 +1186,88 @@ def _append_attempt_entry(attempts_path: pathlib.Path, state_label: str, iters: 
     current = attempts_path.read_text(encoding="utf-8") if attempts_path.exists() else ""
     if "_No attempts recorded yet._" in current:
         current = current.replace("_No attempts recorded yet._", "").rstrip()
+    current = _trim_previous_log_excerpts(current)
     attempts_path.write_text(current + entry + "\n", encoding="utf-8")
+
+
+_ATTEMPT_HEADER_PREFIX = "### Attempt — state="
+_LOG_EXCERPT_HEADER = "Log excerpt:"
+_LOG_EXCERPT_TRIMMED = "_(log excerpt trimmed — only the most recent attempt keeps its full log)_"
+
+
+def _trim_previous_log_excerpts(text: str) -> str:
+    """Replace every `Log excerpt:` block already in attempts.md with a placeholder.
+
+    Every authoring role is told to read attempts.md IN FULL on each retry
+    (dp-implementor.md [Step 1.2]), so an append-only file whose every entry
+    carries a ~30-line test log makes retry N pay for all N-1 earlier logs —
+    quadratic in the iteration budget. The failure_details line and the attempt
+    label of every entry are preserved, so the "is this claim already recorded?"
+    check (dp-implementor.md Rule 13) still works; only the bulky raw log of
+    superseded attempts goes. Called just before appending, so the newest entry
+    always keeps its full excerpt.
+
+    A block runs from a lone `Log excerpt:` line to the next attempt header (or
+    EOF). Idempotent: an already-trimmed block has no header line left to match.
+    """
+    out, skipping = [], False
+    for line in text.splitlines():
+        if skipping:
+            # Only a real attempt header ends the block. Matching a bare "###"
+            # would let a markdown heading inside a log excerpt end it early.
+            if line.startswith(_ATTEMPT_HEADER_PREFIX):
+                skipping = False
+            else:
+                continue
+        if line.strip() == _LOG_EXCERPT_HEADER:
+            out.append(_LOG_EXCERPT_TRIMMED)
+            skipping = True
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+# A single failing stage's log excerpt. dp-tester.md asks for ~30 lines but
+# nothing enforces it (test-result.schema.json sets no maxLength), and this text
+# is inlined into the implementor's user prompt as well as written to
+# attempts.md — so an oversized excerpt is paid for on every retry.
+_LOG_EXCERPT_MAX_LINES = 40
+_LOG_EXCERPT_MAX_CHARS = 4000
+
+
+def _cap_log_excerpt(excerpt: str) -> str:
+    """Bound a tester log excerpt, keeping the TAIL (where the failure is)."""
+    excerpt = (excerpt or "").strip()
+    if not excerpt:
+        return ""
+    lines = excerpt.splitlines()
+    dropped_lines = max(0, len(lines) - _LOG_EXCERPT_MAX_LINES)
+    if dropped_lines:
+        lines = lines[-_LOG_EXCERPT_MAX_LINES:]
+    capped = "\n".join(lines)
+    if len(capped) > _LOG_EXCERPT_MAX_CHARS:
+        capped = capped[-_LOG_EXCERPT_MAX_CHARS:]
+        # The character cap can bisect a line; drop the partial head line so the
+        # excerpt still reads as whole lines.
+        nl = capped.find("\n")
+        capped = capped[nl + 1:] if nl != -1 else capped
+        dropped_lines = max(dropped_lines, 1)
+    if dropped_lines:
+        capped = f"_(earlier log lines omitted)_\n{capped}"
+    return capped
 
 
 def _test_failure_text(result: dict) -> str:
     """Human-readable retry context from a failing test-result.json."""
     parts = [result.get("failure_details", "").strip()]
-    excerpt = result.get("log_excerpt", "").strip()
+    excerpt = _cap_log_excerpt(result.get("log_excerpt", ""))
     if excerpt:
-        parts.append("Log excerpt:\n" + excerpt)
+        parts.append(f"{_LOG_EXCERPT_HEADER}\n{excerpt}")
     return "\n\n".join(p for p in parts if p)
+
+
+# Shared by the attempts.md record and the retry echo, so the two cannot drift.
+_MAX_ECHOED_FINDINGS = 8
 
 
 def _review_failure_text(result: dict) -> str:
@@ -1208,7 +1280,7 @@ def _review_failure_text(result: dict) -> str:
     findings = result.get("findings") or []
     if findings:
         lines = ["Findings:"]
-        for f in findings[:8]:
+        for f in findings[:_MAX_ECHOED_FINDINGS]:
             sev = f.get("severity", "?")
             loc = f" ({f['file']})" if f.get("file") else ""
             title = (f.get("title") or "").strip()
@@ -1654,7 +1726,7 @@ def cmd_advance(args) -> None:
                                   "contract_path": contract_path,
                                   "attempts_path": str(run_dir / "attempts.md"),
                                   "failure_details": result.get("failure_details", ""),
-                                  "log_excerpt": result.get("log_excerpt", "")})
+                                  "log_excerpt": _cap_log_excerpt(result.get("log_excerpt", ""))})
 
     # --- review ---
     elif current == "review":
@@ -1716,7 +1788,18 @@ def cmd_advance(args) -> None:
                          "attempts_path": attempts_path,
                          "verdict": result.get("verdict"),
                          "summary": result.get("summary", ""),
-                         "findings": result.get("findings", [])}
+                         # BLOCKING findings only, capped. Unlike the
+                         # `report_failure` echo above — which is a final report
+                         # for a human and keeps the full set — this one is
+                         # rendered straight into the retry role's user prompt
+                         # (assemble_prompt dumps it as one JSON line, `body` and
+                         # `recommendation` included). The whole set was both the
+                         # largest inline payload of any echo and a pile of
+                         # advisory findings the role is not being asked to fix.
+                         # Under verdict-based gating (review_block_severity is
+                         # None) `blocking` is still the entire set, so nothing
+                         # is lost where there is no severity to filter on.
+                         "findings": blocking[:_MAX_ECHOED_FINDINGS]}
                 if touches_tests:
                     extra["test_implementor_config"] = cfg["llm"].get("test_implementor", {})
                 _append_attempt_entry(pathlib.Path(attempts_path), "review",
@@ -2002,6 +2085,79 @@ def cmd_status(args) -> None:
         "started_at": state["started_at"],
         "updated_at": state["updated_at"],
         "history_length": len(state.get("history", [])),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: stats (token-cost accounting)
+# ---------------------------------------------------------------------------
+
+def _file_size(path: pathlib.Path) -> "int | None":
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def cmd_stats(args) -> None:
+    """Report where a finished (or in-flight) run spent its prompt bytes.
+
+    Token spend is not directly observable from here — the runners are separate
+    CLI processes and nothing reports usage back — so this measures the inputs
+    the driver DOES control: the assembled prompts it wrote, the runner logs it
+    captured, the attempts.md it grows, and the number of transitions (each of
+    which costs the orchestrator a state-file read plus a turn). It exists so a
+    change aimed at reducing cost can be checked against a before/after run
+    rather than argued about, the way RUNNERS.md's claims are measured.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    state = load_state(run_dir)
+
+    stages, totals = [], {"system": 0, "user": 0, "log": 0, "result": 0}
+    for iter_dir in sorted((run_dir / "iterations").glob("*")):
+        if not iter_dir.is_dir():
+            continue
+        for role in sorted(ROLE_META):
+            sys_b = _file_size(iter_dir / f"{role}-system.txt")
+            if sys_b is None:
+                continue  # this role did not run in this iteration
+            user_b = _file_size(iter_dir / f"{role}-user.txt") or 0
+            log_b = _file_size(iter_dir / f"{role}-runner.log") or 0
+            result_b = sum(_file_size(p) or 0 for p in iter_dir.glob("*result*.json"))
+            stages.append({"iteration": iter_dir.name, "role": role,
+                           "system_bytes": sys_b, "user_bytes": user_b,
+                           "log_bytes": log_b, "prompt_bytes": sys_b + user_b})
+            totals["system"] += sys_b
+            totals["user"] += user_b
+            totals["log"] += log_b
+            totals["result"] += result_b
+
+    history = state.get("history", [])
+    emit({
+        "run_id": state["run_id"],
+        "state": state["state"],
+        "tdd_mode": state.get("tdd_mode"),
+        "transitions": len(history),
+        "iterations": state["iterations"],
+        "stages": stages,
+        "totals": {
+            "stage_count": len(stages),
+            "prompt_bytes": totals["system"] + totals["user"],
+            "system_bytes": totals["system"],
+            "user_bytes": totals["user"],
+            "runner_log_bytes": totals["log"],
+            "result_bytes": totals["result"],
+            "attempts_bytes": _file_size(run_dir / "attempts.md") or 0,
+            "contract_bytes": _file_size(run_dir / "contract.md") or 0,
+            "manifest_bytes": _file_size(run_dir / "changed-manifest.txt") or 0,
+            "last_advance_bytes": _file_size(run_dir / "last-advance.json") or 0,
+        },
+        "note": "Bytes the driver wrote or captured. A runner's own token spend "
+                "(codebase exploration) is not visible here; `transitions` is the "
+                "orchestrator-side proxy, since each one costs a state-file read. "
+                "`stages` undercounts where two states share a role and an iteration "
+                "directory — red_test and test both write tester-system.txt, so the "
+                "second overwrites the first and only one row appears.",
     })
 
 
@@ -2420,10 +2576,18 @@ def cmd_check_boundary(args) -> None:
         die("llm.test_implementor.test_paths is empty — cannot enforce the role boundary.")
 
     changed_raw, changed_warnings = _resolve_changed_paths(args)
+    emit(_do_check_boundary(test_paths, args.role, changed_raw, changed_warnings))
+
+
+def _do_check_boundary(test_paths: list, role: str, changed_raw: list,
+                       changed_warnings: list) -> dict:
+    """The boundary verdict as a payload. Shared verbatim by `check-boundary` and
+    `finish-authoring`, so the consolidated command cannot report a different
+    verdict from the standalone one."""
     changed = [c for c in changed_raw if c.strip()]
-    ok, reason, violating, message = _boundary_verdict(test_paths, changed, args.role)
-    emit({"ok": ok, "reason": reason, "role": args.role, "violating": violating,
-          "warnings": changed_warnings, "message": message})
+    ok, reason, violating, message = _boundary_verdict(test_paths, changed, role)
+    return {"ok": ok, "reason": reason, "role": role, "violating": violating,
+            "warnings": changed_warnings, "message": message}
 
 
 # ---------------------------------------------------------------------------
@@ -2449,9 +2613,15 @@ def cmd_record_changes(args) -> None:
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
         die(f"Run directory not found: {run_dir}")
-    manifest_path = run_dir / "changed-manifest.txt"
-
     changed_raw, changed_warnings = _resolve_changed_paths(args)
+    emit(_do_record_changes(run_dir, changed_raw, changed_warnings))
+
+
+def _do_record_changes(run_dir: pathlib.Path, changed_raw: list,
+                       changed_warnings: list) -> dict:
+    """The manifest merge as a payload. Shared verbatim by `record-changes` and
+    `finish-authoring`."""
+    manifest_path = run_dir / "changed-manifest.txt"
 
     incoming = []
     skipped = []
@@ -2474,8 +2644,8 @@ def cmd_record_changes(args) -> None:
     merged = sorted(set(existing) | set(incoming))
     manifest_path.write_text("".join(f"{p}\n" for p in merged), encoding="utf-8")
 
-    emit({"recorded": incoming, "skipped": skipped, "warnings": changed_warnings,
-          "manifest_path": str(manifest_path), "total": len(merged)})
+    return {"recorded": incoming, "skipped": skipped, "warnings": changed_warnings,
+            "manifest_path": str(manifest_path), "total": len(merged)}
 
 
 # ---------------------------------------------------------------------------
@@ -2794,16 +2964,22 @@ def cmd_collect_delta(args) -> None:
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
         die(f"Run directory not found: {run_dir}")
-    work_root = _run_work_root(run_dir)
     state = load_state(run_dir)
     out = pathlib.Path(args.out) if args.out else get_iter_path(run_dir, state) / "changed-paths.txt"
+    emit(_do_collect_delta(run_dir, out, args.subtract_manifest))
+
+
+def _do_collect_delta(run_dir: pathlib.Path, out: pathlib.Path,
+                      subtract_manifest: bool) -> dict:
+    """The delta computation as a payload. Shared verbatim by `collect-delta` and
+    `finish-authoring`."""
+    work_root = _run_work_root(run_dir)
 
     if not _is_git_repo(work_root):
-        emit({"ok": True, "git": False, "changed": [], "count": 0, "empty": True,
-              "baseline_source": "none", "baseline_valid": False, "fallback_used": False,
-              "subtracted": [], "changed_file": str(out), "warnings": [],
-              "message": "work_root is not a git repository — no delta to compute."})
-        return
+        return {"ok": True, "git": False, "changed": [], "count": 0, "empty": True,
+                "baseline_source": "none", "baseline_valid": False, "fallback_used": False,
+                "subtracted": [], "changed_file": str(out), "warnings": [],
+                "message": "work_root is not a git repository — no delta to compute."}
 
     info = _read_baseline(run_dir, work_root)
     changed, diff_failed = _compute_delta(work_root, info["tree"])
@@ -2815,7 +2991,7 @@ def cmd_collect_delta(args) -> None:
         changed, _ = _compute_delta(work_root, None)
 
     subtracted = []
-    if args.subtract_manifest:
+    if subtract_manifest:
         recorded = set(_manifest_lines(run_dir))
         subtracted = [p for p in changed if p in recorded]
         changed = [p for p in changed if p not in recorded]
@@ -2828,10 +3004,92 @@ def cmd_collect_delta(args) -> None:
             "Baseline unusable ({}), so the delta was computed against the index instead of a "
             "tree object — a path the role staged itself may be missing from it."
             .format(info["source"]))
-    emit({"ok": True, "git": True, "changed": changed, "count": len(changed),
-          "empty": len(changed) == 0, "baseline_source": info["source"],
-          "baseline_valid": info["valid"], "fallback_used": fallback_used,
-          "subtracted": subtracted, "changed_file": str(out), "warnings": warnings})
+    return {"ok": True, "git": True, "changed": changed, "count": len(changed),
+            "empty": len(changed) == 0, "baseline_source": info["source"],
+            "baseline_valid": info["valid"], "fallback_used": fallback_used,
+            "subtracted": subtracted, "changed_file": str(out), "warnings": warnings}
+
+
+_FINISH_AUTHORING_ROLES = ("implementation", "test_implementation")
+
+
+def cmd_finish_authoring(args) -> None:
+    """collect-delta → check-boundary → record-changes, in one call.
+
+    The three ran back-to-back in every authoring state, each taking nothing but
+    `--run` and a path this driver had just written itself. Every one of them is
+    an orchestrator turn, and a turn re-bills the whole conversation — so the
+    sequence cost far more in tokens than the work it did. Consolidating also
+    removes the orchestrator's opportunity to run them out of order or skip one,
+    which is the same reason the git commands moved here in 7.9.0/7.10.0.
+
+    Deliberately NOT included: `repair-boundary`. It deletes files, and chaining
+    a destructive action off a verdict computed in the same breath is exactly the
+    coupling 7.9.0's blast-radius note argues against — a violation returns here
+    with `next_action: "repair"` and the caller decides. Recording is likewise
+    skipped on a violation, so the manifest only ever sees a post-repair delta.
+    """
+    run_dir = pathlib.Path(args.run).resolve()
+    if not run_dir.exists():
+        die(f"Run directory not found: {run_dir}")
+    if args.role not in _FINISH_AUTHORING_ROLES:
+        die(f"Unknown role for finish-authoring: {args.role} "
+            f"(expected one of {', '.join(_FINISH_AUTHORING_ROLES)})")
+    state = load_state(run_dir)
+    out = get_iter_path(run_dir, state) / "changed-paths.txt"
+
+    delta = _do_collect_delta(run_dir, out, subtract_manifest=False)
+    payload = {"ok": True, "role": args.role, "delta": delta, "boundary": None,
+               "recorded": None, "next_action": "advance",
+               "warnings": list(delta.get("warnings", []))}
+
+    if not delta.get("git"):
+        payload["next_action"] = "advance"
+        payload["message"] = delta.get("message")
+        emit(payload)
+        return
+
+    # The boundary guard is TDD-only for the implementor (there is no test author
+    # to be walled off from in a legacy run); the test author only exists under
+    # TDD at all. tdd_mode is read from the run's own frozen state — the driver
+    # reading its own state, not the orchestrator reading config.snapshot.json.
+    enforce = bool(state.get("tdd_mode", False)) or args.role == "test_implementation"
+    if enforce:
+        cfg = load_json(run_dir / "config.snapshot.json")
+        test_paths = cfg.get("llm", {}).get("test_implementor", {}).get("test_paths", [])
+        if not test_paths:
+            die("llm.test_implementor.test_paths is empty — cannot enforce the role boundary.")
+        changed_raw, changed_warnings = _read_changed_file(out)
+        boundary = _do_check_boundary(test_paths, args.role, changed_raw, changed_warnings)
+        payload["boundary"] = boundary
+        payload["warnings"].extend(boundary.get("warnings", []))
+        if not boundary["ok"]:
+            # `no_match` means test_paths is misconfigured, not that the role
+            # misbehaved — repair-boundary refuses it outright, so pointing the
+            # caller at repair would send it into a loop it cannot win.
+            payload.update({"ok": False,
+                            "next_action": "stop" if boundary["reason"] == "no_match" else "repair",
+                            "message": boundary["message"]})
+            emit(payload)
+            return
+
+    changed_raw, changed_warnings = _read_changed_file(out)
+    recorded = _do_record_changes(run_dir, changed_raw, changed_warnings)
+    payload["recorded"] = recorded
+    payload["warnings"].extend(recorded.get("warnings", []))
+    # De-duplicate, preserving order: the same delta file is read up to three
+    # times above, so an ambiguous-path warning would otherwise come back
+    # verbatim two or three times. The per-step `warnings` stay untouched inside
+    # `delta`/`boundary`/`recorded`; this is the union, for relaying.
+    payload["warnings"] = list(dict.fromkeys(payload["warnings"]))
+    emit(payload)
+
+
+def _read_changed_file(path: pathlib.Path) -> "tuple[list[str], list[str]]":
+    """Read a delta file through the same validation `--changed-file` applies, so
+    finish-authoring's internal hand-off is not a laxer path than the CLI one."""
+    ns = argparse.Namespace(changed=None, changed_file=str(path))
+    return _resolve_changed_paths(ns)
 
 
 def _containment_error(work_root: pathlib.Path, p: str) -> "str | None":
@@ -2881,10 +3139,13 @@ def _containment_error(work_root: pathlib.Path, p: str) -> "str | None":
 def cmd_repair_boundary(args) -> None:
     """Revert a role's boundary violations, then report the remaining delta.
 
-    Never deletes on a `checkout` failure — only on a CONFIRMED absence from the
-    baseline tree (`cat-file -e`, prefix-aware). Treating any checkout failure as
-    licence to delete is what caused 7.5.2/7.5.3; a `checkout` can fail for
-    reasons that have nothing to do with the path being new.
+    Never deletes on a `checkout` failure — only on a CONFIRMED absence of the
+    path before this role ran. Treating any checkout failure as licence to delete
+    is what caused 7.5.2/7.5.3; a `checkout` can fail for reasons that have
+    nothing to do with the path being new. What "confirmed" means depends on the
+    mode: `tree` probes the baseline tree (`cat-file -e`, prefix-aware), `index`
+    (the degraded path, taken when no baseline tree resolves) probes the index
+    (`ls-files --error-unmatch`) — a tracked path is never deleted there either.
     """
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
@@ -2960,12 +3221,25 @@ def cmd_repair_boundary(args) -> None:
                 except OSError as e:
                     failed.append({"path": p, "error": str(e)})
         else:
-            # No usable baseline: index-relative revert only. This form can only
-            # ever no-op, never delete an unrelated file.
+            # No usable baseline: index-relative revert only. `checkout` here can
+            # only ever no-op or restore, never delete an unrelated file.
             co = _git(work_root, "checkout", "--", _pathspec(p))
             if co.returncode == 0:
                 reverted.append(p)
             else:
+                # A failed `checkout` is NOT on its own a licence to delete —
+                # that inference is exactly what 7.5.2/7.5.3 removed from the
+                # tree branch above, where a `cat-file -e` probe now confirms the
+                # absence first. There is no baseline tree to probe here, but the
+                # index answers the same question: a TRACKED path existed before
+                # this role ran, so a checkout that failed for some other reason
+                # (an index lock, an unmerged entry) must not take it out.
+                tracked = _git(work_root, "ls-files", "--error-unmatch", "--",
+                               _pathspec(p)).returncode == 0
+                if tracked:
+                    failed.append({"path": p, "error": (co.stderr or co.stdout).strip()
+                                   or "checkout failed for a tracked path; refusing to delete"})
+                    continue
                 try:
                     if (work_root / p).exists():
                         (work_root / p).unlink()
@@ -4785,12 +5059,14 @@ DRIVER CLI
   resume           Re-emit the current state's landing echo to continue an interrupted run
   cleanup-worktree Remove a --worktree run's checkout + branch (no-op if not a worktree run)
   status           Print current run state
+  stats            Report a run's prompt/log byte spend and transition count
   validate-config  Check config completeness and schema   [--plan <path>]
   validate-result  Check a test/review/implementor/test_implementor/plan_review result file
   check-boundary   (TDD) verify a role only touched files it is allowed to   [--changed-file <path>]
   record-changes   Accumulate pipeline-produced files into changed-manifest.txt   [--changed-file <path>]
   snapshot-baseline   Stage + snapshot the authoring baseline as a tree object   [--force]
   collect-delta       Compute this turn's delta into a file   [--out <path>] [--subtract-manifest]
+  finish-authoring    collect-delta + check-boundary + record-changes in one call (never repairs)
   repair-boundary     (TDD) revert a role's boundary violations (refuses on no_match)
   prepare-review-diff Write the reviewer's change diff, restoring the index afterwards   [--out <path>]
   commit-manifest     Commit only pipeline-produced files, via a temp index (staging never hits the user's)
@@ -4896,6 +5172,9 @@ def main() -> None:
     p_sta = sub.add_parser("status")
     p_sta.add_argument("--run", required=True)
 
+    p_stats = sub.add_parser("stats")
+    p_stats.add_argument("--run", required=True)
+
     p_vc = sub.add_parser("validate-config")
     p_vc.add_argument("--config", required=True)
     # Optional: also check a plan body (the whole plan.md is the contract), i.e.
@@ -4930,6 +5209,10 @@ def main() -> None:
                       help="where to write the delta (default: <iter_dir>/changed-paths.txt)")
     p_cd.add_argument("--subtract-manifest", dest="subtract_manifest", action="store_true",
                       help="drop paths already in changed-manifest.txt (states/resume.md)")
+
+    p_fa = sub.add_parser("finish-authoring")
+    p_fa.add_argument("--run", required=True)
+    p_fa.add_argument("--role", required=True, choices=list(_FINISH_AUTHORING_ROLES))
 
     p_rb = sub.add_parser("repair-boundary")
     p_rb.add_argument("--run", required=True)
@@ -5011,12 +5294,14 @@ def main() -> None:
         "resume":           cmd_resume,
         "cleanup-worktree": cmd_cleanup_worktree,
         "status":           cmd_status,
+        "stats":            cmd_stats,
         "validate-config":  cmd_validate_config,
         "validate-result":  cmd_validate_result,
         "check-boundary":   cmd_check_boundary,
         "record-changes":   cmd_record_changes,
         "snapshot-baseline": cmd_snapshot_baseline,
         "collect-delta":    cmd_collect_delta,
+        "finish-authoring": cmd_finish_authoring,
         "repair-boundary":  cmd_repair_boundary,
         "prepare-review-diff": cmd_prepare_review_diff,
         "commit-manifest":  cmd_commit_manifest,

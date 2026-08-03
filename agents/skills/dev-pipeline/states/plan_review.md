@@ -20,7 +20,7 @@
   python3 <driver_path> review-plan --plan <plan_path> --config <project_root>/.dev-pipeline/dev-pipeline.config.json --focus-file <focus_scratch_path> --consume-focus-file
   ```
   `--focus-file` carries [Step 2]'s drafted focus for this call only (`--focus <text>` for a short one-liner; the two are mutually exclusive). The driver validates it (non-empty, no `<...>` placeholder), snapshots it into the review dir, and never writes it to `config.json`.
-  For a bash runner, **run this in the foreground and wait for it to return** — the recommended default per [SKILL §Role Execution](../SKILL.md#-role-execution); backgrounding it means polling it, which costs an orchestrator turn per check and buys nothing. **Before launching**, raise your host's own command cap for the call and — for a call you expect to take a while — point the user at `<review_dir>/plan_reviewer-runner.log` (streamed live) to `tail -f`; a read-only reviewer whose command redirects its stdout to the result file writes little there until it exits, which is normal. Background it only on that section's exceptions (a host cap too low for this runner, a user asking to be kept posted, a prior killed attempt); if a foreground call is killed you get no `run-stage` JSON at all — handle it per that section, never by inventing a result.
+  For a bash runner, **run this in the foreground and wait** — see [SKILL §Role Execution](../SKILL.md#-role-execution) for the host command cap to raise first, the `<review_dir>/plan_reviewer-runner.log` to point the user at, the narrow exceptions that justify backgrounding, and what to do if the call is killed.
   Read the JSON output — it follows the **exact same contract as `run-stage`** (this command assembles the prompt and executes `config.runners.plan_reviewer` internally), so handle it identically to any other role:
   - **No `mode` field** (a bash result) — `ok: true` → continue to [Step 4]. `ok: false` with `reason: "all_runners_failed"` → stop and report the `attempts` to the user; do not retry yourself.
   - **`mode: "subagent"` / `"main-session"`** — follow SKILL [§Role Execution] exactly as for any other role (dispatch a subagent with the assembled prompt verbatim, or perform it yourself after compacting), then validate with:
@@ -36,7 +36,7 @@
 **Checklist:**
 - [ ] Checked `runners.plan_reviewer` (runner only — `focus` is never config); if missing, recommended it, got approval, and wrote **only** that key via `apply-config` (bounded repair loop on failure)
 - [ ] Read `plan_path`, drafted a `focus` tailored to **this** plan's subject and risks (where to look, never what I found), got the user's approval, and passed it via `--focus-file --consume-focus-file` — every invocation, never written to `config.json`; the driver disposes of the scratch
-- [ ] Ran `driver review-plan` in the **foreground** with the drafted focus passed via `--focus-file` (background only on [SKILL §Role Execution](../SKILL.md#-role-execution)'s exceptions; for a long call, pointed the user at `<review_dir>/plan_reviewer-runner.log` before launching)
+- [ ] Ran `driver review-plan` in the foreground with the drafted focus passed via `--focus-file`
 - [ ] Handled a bash `ok`/`all_runners_failed` result, or followed [§Role Execution] + `finalize-stage` for a subagent/main-session handoff
 - [ ] Showed the user `verdict`, `summary`, and every finding in full
 - [ ] Stopped without touching `plan.md` and without entering planning/config-gate/init

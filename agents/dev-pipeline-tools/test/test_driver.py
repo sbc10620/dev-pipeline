@@ -1176,6 +1176,49 @@ class TestAttemptAutoRecord(PipelineTestCase):
         self.assertIn("src/a.py", body)
         self.assertIn("state=review", body)
 
+    def test_only_the_newest_attempt_keeps_its_log_excerpt(self):
+        """attempts.md is read IN FULL by every authoring role on every retry
+        (dp-implementor.md [Step 1.2]), so an append-only file carrying one raw
+        test log per entry makes retry N pay for all N-1 earlier logs. The
+        failure_details and the attempt labels stay — only superseded raw logs go,
+        so Rule 13's "is this already recorded?" check still works."""
+        p = self.started()
+        self.to_test_state(p)
+        attempts = p.run_dir / "attempts.md"
+        for n in (1, 2, 3):
+            p.write_test_result(status="fail", failure_type="code",
+                                failure_details=f"detail number {n}",
+                                log_excerpt=f"RAW LOG BODY {n}")
+            self.assertEqual(p.advance().json["next_state"], "implementation")
+            p.write_implementor_result(status="implemented")
+            self.assertEqual(p.advance().json["next_state"], "test")
+        body = attempts.read_text(encoding="utf-8")
+        # Every attempt's own diagnosis survives...
+        for n in (1, 2, 3):
+            self.assertIn(f"detail number {n}", body)
+        # ...but only the newest keeps its raw log.
+        self.assertNotIn("RAW LOG BODY 1", body)
+        self.assertNotIn("RAW LOG BODY 2", body)
+        self.assertIn("RAW LOG BODY 3", body)
+        self.assertIn("log excerpt trimmed", body)
+
+    def test_an_oversized_log_excerpt_is_capped(self):
+        """dp-tester.md asks for ~30 lines and the schema enforces no maximum, so
+        a runaway excerpt would land in attempts.md AND inline in the retry
+        prompt. The tail is kept — that is where the failure is."""
+        p = self.started()
+        self.to_test_state(p)
+        huge = "\n".join(f"log line {i}" for i in range(500))
+        p.write_test_result(status="fail", failure_type="code",
+                            failure_details="boom", log_excerpt=huge)
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        for sink in (r.json["log_excerpt"],
+                     (p.run_dir / "attempts.md").read_text(encoding="utf-8")):
+            self.assertIn("log line 499", sink)      # tail kept
+            self.assertNotIn("log line 0\n", sink)   # head dropped
+        self.assertIn("earlier log lines omitted", r.json["log_excerpt"])
+
     def test_red_not_confirmed_records_vacuous_note(self):
         p = self.make_pipeline(tdd_mode=True)
         p.init()
@@ -1188,6 +1231,44 @@ class TestAttemptAutoRecord(PipelineTestCase):
         body = (p.run_dir / "attempts.md").read_text(encoding="utf-8")
         self.assertIn("vacuous", body)
         self.assertIn("state=red_test", body)
+
+
+class TestStats(PipelineTestCase):
+    """`driver stats` reports the inputs the driver controls, so a change aimed
+    at reducing cost can be measured against a before/after run rather than
+    argued about."""
+
+    def test_reports_transitions_and_run_level_sizes(self):
+        p = self.started()
+        self.to_test_state(p)
+        r = run_driver("stats", "--run", str(p.run_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        j = r.json
+        self.assertEqual(j["state"], "test")
+        # state.json's history records init itself plus the two advances.
+        self.assertEqual(j["transitions"], 3)
+        self.assertGreater(j["totals"]["contract_bytes"], 0)
+        self.assertGreater(j["totals"]["attempts_bytes"], 0)
+        self.assertGreater(j["totals"]["last_advance_bytes"], 0)
+        # No runner ran (results are written directly by the fixture), so there
+        # are no assembled prompts to account for.
+        self.assertEqual(j["totals"]["stage_count"], 0)
+
+    def test_counts_assembled_prompts_per_stage(self):
+        p = self.started()
+        self.to_test_state(p)
+        iter_dir = p.run_dir / "iterations" / "1"
+        iter_dir.mkdir(parents=True, exist_ok=True)
+        (iter_dir / "tester-system.txt").write_text("s" * 100, encoding="utf-8")
+        (iter_dir / "tester-user.txt").write_text("u" * 20, encoding="utf-8")
+        (iter_dir / "tester-runner.log").write_text("l" * 7, encoding="utf-8")
+        j = run_driver("stats", "--run", str(p.run_dir)).json
+        stage = next(s for s in j["stages"] if s["role"] == "tester")
+        self.assertEqual(stage["system_bytes"], 100)
+        self.assertEqual(stage["user_bytes"], 20)
+        self.assertEqual(stage["prompt_bytes"], 120)
+        self.assertEqual(j["totals"]["prompt_bytes"], 120)
+        self.assertEqual(j["totals"]["runner_log_bytes"], 7)
 
 
 class TestResume(PipelineTestCase):
@@ -2522,6 +2603,79 @@ class TestAdvanceEchoes(PipelineTestCase):
         r1 = p.advance()
         self.assertEqual(r1.json["next_state"], "test_implementation")
         self.assertTrue(r1.json["tdd_mode"])
+
+    def test_review_retry_echoes_blocking_findings_only(self):
+        """The retry echo's `findings` is rendered inline into the retry role's
+        user prompt (assemble_prompt dumps it as one JSON line, `body` and
+        `recommendation` included) — so advisory findings the gate did not fail on
+        were both the largest inline payload of any echo and noise the role is not
+        being asked to fix."""
+        p = self.started()   # default gate: critical+high block
+        self.to_test_state(p)
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        p.write_review_result(
+            verdict="needs-attention",
+            findings=[finding(severity="critical", title="blocks one", file="src/a.py"),
+                      finding(severity="high", title="blocks two", file="src/b.py"),
+                      finding(severity="medium", title="advisory one", file="src/c.py"),
+                      finding(severity="low", title="advisory two", file="src/d.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        titles = [f["title"] for f in r.json["findings"]]
+        self.assertEqual(titles, ["blocks one", "blocks two"])
+
+    def test_review_retry_findings_are_capped(self):
+        p = self.started()
+        self.to_test_state(p)
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        p.write_review_result(
+            verdict="needs-attention",
+            findings=[finding(severity="critical", title=f"f{i}", file="src/a.py")
+                      for i in range(20)])
+        r = p.advance()
+        self.assertEqual(len(r.json["findings"]), 8)
+
+    def test_verdict_gating_keeps_the_whole_finding_set(self):
+        """With review_block_severity null there is no severity to filter on, so
+        `blocking` is the entire set — the cap must not silently drop findings
+        that the gate does consider blocking."""
+        p = self.started(review_block_severity=None)
+        self.to_test_state(p)
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        p.write_review_result(
+            verdict="needs-attention",
+            findings=[finding(severity="low", title="low one", file="src/a.py"),
+                      finding(severity="medium", title="medium one", file="src/b.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertEqual([f["title"] for f in r.json["findings"]],
+                         ["low one", "medium one"])
+
+    def test_terminal_failure_report_keeps_every_finding(self):
+        """The `report_failure` echo is a final report for a HUMAN, not a role
+        prompt — it deliberately keeps the full set where the retry echo does not."""
+        p = self.started(max_review_iteration=1)
+        self.to_test_state(p)
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        blocking_plus_advisory = [
+            finding(severity="critical", title="blocks", file="src/a.py"),
+            finding(severity="low", title="advisory", file="src/b.py")]
+        # Burn the one permitted retry so the second failure exhausts the budget.
+        p.write_review_result(verdict="needs-attention", findings=blocking_plus_advisory)
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        p.write_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+        p.write_review_result(verdict="needs-attention", findings=blocking_plus_advisory)
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "failed")
+        self.assertEqual([f["title"] for f in r.json["findings"]],
+                         ["blocks", "advisory"])
 
     def test_every_runners_echo_key_is_denylisted(self):
         # Structural regression guard (7.7.0): every `e["<x>_runners"] = ...` key
@@ -4508,6 +4662,122 @@ class TestSnapshotBaseline(GitBookkeepingTestCase):
         self.assertEqual(j["reason"], "not_a_git_repo")
 
 
+class TestFinishAuthoring(GitBookkeepingTestCase):
+    """collect-delta + check-boundary + record-changes in one orchestrator turn.
+
+    Each of the three was a separate driver call in every authoring state, and a
+    turn re-bills the whole conversation — so the sequence cost far more in
+    tokens than the work it did.
+    """
+
+    def finish(self, p, role):
+        r = run_driver("finish-authoring", "--run", str(p.run_dir), "--role", role)
+        return r
+
+    def _authored(self, p, prod=None, tests=None):
+        for rel, content in list((prod or {}).items()) + list((tests or {}).items()):
+            fp = p.project / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+    def test_matches_the_three_separate_calls(self):
+        """The consolidated command must not report a different verdict from the
+        sequence it replaces. Two identical runs, compared field by field."""
+        p = self.started_git()
+        self.snapshot(p)
+        self._authored(p, tests={"tests/t.py": "def test_x(): pass\n"})
+        combined = self.finish(p, "test_implementation").json
+
+        # Same delta, checked and recorded the long way in a second run.
+        q = self.started_git()
+        self.snapshot(q)
+        self._authored(q, tests={"tests/t.py": "def test_x(): pass\n"})
+        delta = self.collect(q)
+        cf = delta["changed_file"]
+        boundary = run_driver("check-boundary", "--run", str(q.run_dir),
+                              "--role", "test_implementation",
+                              "--changed-file", str(cf)).json
+        recorded = run_driver("record-changes", "--run", str(q.run_dir),
+                              "--changed-file", str(cf)).json
+
+        self.assertEqual(combined["delta"]["changed"], delta["changed"])
+        self.assertEqual(combined["delta"]["fallback_used"], delta["fallback_used"])
+        self.assertEqual(combined["boundary"]["ok"], boundary["ok"])
+        self.assertEqual(combined["boundary"]["reason"], boundary["reason"])
+        self.assertEqual(combined["boundary"]["violating"], boundary["violating"])
+        self.assertEqual(combined["recorded"]["recorded"], recorded["recorded"])
+        self.assertEqual(combined["next_action"], "advance")
+        self.assertTrue(combined["ok"])
+
+    def test_writes_the_manifest(self):
+        p = self.started_git()
+        self.snapshot(p)
+        self._authored(p, tests={"tests/t.py": "def test_x(): pass\n"})
+        j = self.finish(p, "test_implementation").json
+        manifest = (p.run_dir / "changed-manifest.txt").read_text(encoding="utf-8")
+        self.assertIn("tests/t.py", manifest)
+        self.assertEqual(j["recorded"]["total"], 1)
+
+    def test_a_violation_stops_before_recording(self):
+        """The manifest must only ever see a post-repair delta, so a violation
+        returns for the caller to repair rather than recording the out-of-bounds
+        paths — and it never chains into repair-boundary itself, which deletes."""
+        p = self.started_git()
+        self.snapshot(p)
+        self._authored(p, prod={"src/leak.py": "x\n"},
+                       tests={"tests/t.py": "def test_x(): pass\n"})
+        j = self.finish(p, "test_implementation").json
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["next_action"], "repair")
+        self.assertEqual(j["boundary"]["reason"], "out_of_bounds")
+        self.assertIn("src/leak.py", j["boundary"]["violating"])
+        self.assertIsNone(j["recorded"])
+        self.assertFalse((p.run_dir / "changed-manifest.txt").exists())
+        # The violating file is untouched — repairing is the caller's call.
+        self.assertTrue((p.project / "src" / "leak.py").exists())
+
+    def test_no_match_says_stop_not_repair(self):
+        """repair-boundary refuses `no_match` outright (violating is the role's
+        ENTIRE output), so pointing the caller at repair would be a loop it
+        cannot win — test_paths is misconfigured and a human has to fix it."""
+        p = self.started_git()
+        self.snapshot(p)
+        self._authored(p, prod={"src/only_prod.py": "x\n"})
+        j = self.finish(p, "test_implementation").json
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["next_action"], "stop")
+        self.assertEqual(j["boundary"]["reason"], "no_match")
+        self.assertIsNone(j["recorded"])
+
+    def test_implementor_boundary_is_tdd_only(self):
+        """A legacy run has no test author to be walled off from, so the
+        implementor's boundary check does not apply — and the manifest is still
+        recorded."""
+        p = self.started_git(tdd=False)
+        self.snapshot(p)
+        self._authored(p, prod={"src/a.py": "x\n"},
+                       tests={"tests/t.py": "def test_x(): pass\n"})
+        j = self.finish(p, "implementation").json
+        self.assertTrue(j["ok"])
+        self.assertIsNone(j["boundary"])
+        self.assertEqual(j["next_action"], "advance")
+        manifest = (p.run_dir / "changed-manifest.txt").read_text(encoding="utf-8")
+        self.assertIn("tests/t.py", manifest)
+
+    def test_non_git_project_advances_without_a_boundary_check(self):
+        p = self.started()          # plain temp dir, no git
+        j = self.finish(p, "implementation").json
+        self.assertTrue(j["ok"])
+        self.assertFalse(j["delta"]["git"])
+        self.assertIsNone(j["boundary"])
+        self.assertEqual(j["next_action"], "advance")
+
+    def test_rejects_an_unknown_role(self):
+        p = self.started_git()
+        r = self.finish(p, "reviewer")
+        self.assertNotEqual(r.returncode, 0)
+
+
 class TestCollectDelta(GitBookkeepingTestCase):
 
     def test_captures_a_path_the_role_restaged_itself(self):
@@ -4677,6 +4947,69 @@ class TestRepairBoundary(GitBookkeepingTestCase):
         self.assertEqual(j["removed"], [])
         self.assertEqual((p.project / "src" / "only_prod.py").read_text(encoding="utf-8"),
                          "changed\n")
+
+    def test_index_mode_never_deletes_a_tracked_path_on_a_checkout_failure(self):
+        """The 7.5.2/7.5.3 rule, asserted for the DEGRADED path too.
+
+        The tree branch confirms absence with `cat-file -e` before deleting. The
+        index branch had no equivalent — it deleted whenever `checkout` returned
+        non-zero, which is the exact inference those two releases removed. A
+        checkout can fail for reasons unrelated to the path being new; the index
+        answers the same question a baseline tree would, so a TRACKED path is
+        reported as `failed` instead of being taken out.
+
+        A lock file is how the failure is induced: a concurrent git process is a
+        realistic cause, and unlike a permission bit it works with the suite
+        running as root.
+        """
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        # Force the index (no-usable-baseline) mode.
+        (p.run_dir / "baseline.json").write_text(
+            json.dumps({"tree": "f" * 40, "prefix": ""}), encoding="utf-8")
+        (p.run_dir / "baseline-tree.txt").write_text("f" * 40 + "\n", encoding="utf-8")
+
+        (p.project / "src" / "keep.py").write_text("VIOLATED\n", encoding="utf-8")
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        cf = p.project / "changed.txt"
+        cf.write_text("src/keep.py\ntests/t.py\n", encoding="utf-8")
+
+        git_dir = pathlib.Path(self.g(p, "rev-parse", "--absolute-git-dir").stdout.strip())
+        lock = git_dir / "index.lock"
+        lock.write_text("", encoding="utf-8")
+        try:
+            j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        finally:
+            lock.unlink(missing_ok=True)
+
+        self.assertEqual(j["mode"], "index")
+        keep = p.project / "src" / "keep.py"
+        self.assertTrue(keep.exists(), "a tracked file was DELETED on a checkout failure")
+        self.assertEqual(keep.read_text(encoding="utf-8"), "VIOLATED\n")
+        self.assertNotIn("src/keep.py", j["removed"])
+        self.assertIn("src/keep.py", [f["path"] for f in j["failed"]])
+
+    def test_index_mode_still_removes_an_untracked_violation(self):
+        """The guard above must not cost the repair its actual job: a path the
+        role newly created is untracked, so deleting it stays correct."""
+        p = self.started_git(files={"src/keep.py": "PRISTINE\n"})
+        self.snapshot(p)
+        (p.run_dir / "baseline.json").write_text(
+            json.dumps({"tree": "f" * 40, "prefix": ""}), encoding="utf-8")
+        (p.run_dir / "baseline-tree.txt").write_text("f" * 40 + "\n", encoding="utf-8")
+
+        (p.project / "src" / "brand_new.py").write_text("NEW\n", encoding="utf-8")
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("def test_x(): pass\n", encoding="utf-8")
+        cf = p.project / "changed.txt"
+        cf.write_text("src/brand_new.py\ntests/t.py\n", encoding="utf-8")
+
+        j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        self.assertEqual(j["mode"], "index")
+        self.assertIn("src/brand_new.py", j["removed"])
+        self.assertFalse((p.project / "src" / "brand_new.py").exists())
+        self.assertTrue((p.project / "tests" / "t.py").exists())
 
     def test_rejects_paths_that_escape_work_root(self):
         p = self.started_git()
