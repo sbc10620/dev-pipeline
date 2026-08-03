@@ -9,6 +9,49 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [7.10.3] - 2026-08-03
+
+Fixes from the fourth adversarial review in this series. 7.10.2 hardened the manifest
+guard against exactly the one input the previous review reported (`src/..`) and stopped
+there — so the 7.4.0 incident class it exists for was still wide open.
+
+**A manifest line is a git PATHSPEC, not a path.** `*`, `:/`, `:(glob)**` and `:!x`
+contain no `..`, normalize to themselves, and sailed through every containment check.
+
+**Fixed.**
+- **One manifest line committed the entire tree, permanently.** `git add -A -- '*'` staged
+  `secret.env`, `plan.md`, the whole of `.dev-pipeline/` — including the driver's own live
+  `commit-index.tmp` — with `ok: true`, an empty `failed` and an empty `excluded`, so
+  `states/done.md` had nothing to report. Unlike an index mistake this lands in git history.
+- **The same hole let `repair-boundary` empty the index or revert the whole working tree.**
+  `git rm -q -f --cached -- '*'` took the index from 13 entries to 0; `git checkout -- '*'`
+  reverted the role's entire turn. Both reported `ok: true` with `failed: []`.
+  `repair-boundary` is the driver's only file-deleting command and this guard is the thing
+  standing in front of it.
+  Both are fixed twice over: `_containment_error` now rejects pathspec magic and glob
+  metacharacters outright, and every path handed to git as a pathspec goes through
+  `_pathspec()` (`:(literal)`) so git cannot reinterpret it. (`git update-index` is
+  excluded — it takes literal file names and silently ignores the magic, which would have
+  turned the force-remove into a no-op.)
+- **`prepare-review-diff` could still empty the user's index while reporting success** —
+  the defect 7.10.2's headline claimed to have removed. It had *no* containment guard at
+  all, and its index capture was a single unchunked call: a `/etc/passwd` or `:(bogus)x`
+  line made that call exit non-zero, leaving the captured set empty, and the removal set is
+  computed against it — so every mark it had just made was force-removed from an index it
+  never actually read. It now guards the manifest, chunks the capture, and refuses to touch
+  the index at all if the capture fails (`reason: "index_capture_failed"`).
+- **`preexisting_staged` false-alarmed on every run that touched an existing file.** It
+  tested membership in the captured index — i.e. every tracked file — so `states/done.md`
+  told the user "your staged content is gone" for a path nobody had staged. It now requires
+  the captured blob to actually differ from HEAD's. This is the identical defect 7.10.2
+  fixed for `unstaged_during_run`, one line below it in the same payload.
+- The consumed marker is written only on a successful restore, and `hooks_run` reports true
+  for a `commit_failed` — both were listed as 7.10.2 fixes but had **no test**, and both
+  regressed silently when reverted. They have tests now.
+
+**Testing.** Every fix in this release was verified by reverting it and confirming the
+named test fails. The same was done for the two 7.10.2 fixes the review found untested.
+
 ## [7.10.2] - 2026-08-03
 
 Fixes from an adversarial review of 7.10.1 — a release that was itself the product of

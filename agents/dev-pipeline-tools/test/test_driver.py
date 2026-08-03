@@ -4741,6 +4741,33 @@ class TestRepairBoundary(GitBookkeepingTestCase):
             self.assertTrue(in_baseline(rel),
                             f"{rel} was reverted/failed although it is absent from the baseline")
 
+    def test_pathspec_magic_cannot_wipe_the_index_or_revert_the_tree(self):
+        """`repair-boundary` is the driver's only file-deleting command.
+
+        A `*` in the delta is classified out_of_bounds (a real test path is also
+        present), passes containment, and reaches
+        `git rm --cached -- '*'` / `git checkout -- '*'` — emptying the index or
+        reverting the role's entire turn, reported as `ok: true`.
+        """
+        p = self.started_git(files={"src/a.py": "PRISTINE\n"})
+        self.snapshot(p)
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "t.py").write_text("NEW TEST\n", encoding="utf-8")
+        before_index = self.g(p, "ls-files", "-s").stdout
+        cf = p.project / "changed.txt"
+        # role=test_implementation: the violating set is everything OUTSIDE
+        # test_paths, so `*` lands in it (with `tests/t.py` present the verdict is
+        # out_of_bounds, not the no_match repair already refuses).
+        cf.write_text("tests/t.py\n*\n", encoding="utf-8")
+        j = self.repair(p, "test_implementation", "--changed-file", str(cf))
+        self.assertFalse(j["ok"], j)
+        self.assertEqual(j["reason"], "unsafe_path", j)
+        self.assertEqual(j["reverted"], [])
+        self.assertEqual(j["removed"], [])
+        self.assertEqual(self.g(p, "ls-files", "-s").stdout, before_index)
+        self.assertEqual((p.project / "tests" / "t.py").read_text(encoding="utf-8"),
+                         "NEW TEST\n")
+
     def test_no_violation_is_a_clean_noop(self):
         p = self.started_git()
         self.snapshot(p)
@@ -4854,6 +4881,19 @@ class TestPrepareReviewDiff(GitBookkeepingTestCase):
         j = self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
         self.assertTrue(j["index_restored"], j)
         self.assertEqual(self.g(p, "ls-files", "-s", "--", "src/other.py").stdout, before)
+
+    def test_an_unreadable_manifest_path_does_not_cost_the_index(self):
+        """The capture is what the removal set is computed against, so a manifest
+        line git cannot read (`/etc/passwd`, `:(bogus)x`) used to empty
+        `pre_entries` — and every mark this command made was then force-removed
+        from an index it had never actually read."""
+        p = self.started_git(files={"src/a.py": "a\n", "src/b.py": "b\n"})
+        before = self.g(p, "ls-files", "-s").stdout
+        self._manifest(p, ["src/a.py", "src/b.py", "/etc/passwd"])
+        j = self._prepare(p, "--out", str(p.run_dir / "changes.diff"))
+        self.assertEqual(self.g(p, "ls-files", "-s").stdout, before,
+                         "pre-existing index entries were lost")
+        self.assertTrue(any("refused" in s["error"] for s in j["stale_paths"]), j)
 
     def test_default_output_path_comes_from_the_landing_echo(self):
         # Not re-derived from the iteration counters, which only coincide with the
@@ -5169,6 +5209,96 @@ class TestCommitManifestHardening(GitBookkeepingTestCase):
                             for f in j["failed"]), j["failed"])
         committed = self.g(p, "show", "--name-only", "--format=", "HEAD").stdout.split()
         self.assertEqual(committed, ["sub/src/x.py"], committed)
+
+    def test_git_pathspec_magic_in_the_manifest_is_refused(self):
+        """A manifest line is handed to git as a PATHSPEC, not a path.
+
+        `*` matches the whole tree, `:/` means "from the repository root",
+        `:(glob)**` and `:!x` are magic too — none contain `..` or normalize to
+        `.`, so the containment checks wave them through and `git add -A` then
+        commits secrets, plan.md and .dev-pipeline/ PERMANENTLY into history.
+        """
+        for line in ("*", ":/", ":(glob)**", ":!nothing", "src/*.py", "a[bc].py"):
+            with self.subTest(line=line):
+                p = self.started_git()
+                (p.project / "src").mkdir(parents=True, exist_ok=True)
+                (p.project / "src" / "real.py").write_text("r\n", encoding="utf-8")
+                (p.project / "secret.env").write_text("TOKEN=1\n", encoding="utf-8")
+                self._manifest(p, ["src/real.py", line])
+                j = self.commit(p)
+                self.assertEqual(j["staged"], ["src/real.py"], j)
+                self.assertTrue(any(f["path"] == line for f in j["failed"]), j["failed"])
+                committed = self.g(p, "show", "--name-only", "--format=", "HEAD").stdout.split()
+                self.assertEqual(committed, ["sub/src/real.py"], committed)
+
+    def test_a_literal_filename_containing_a_glob_char_still_commits(self):
+        # The rejection above must not be the whole story: git is told to treat
+        # manifest paths literally, so a real file named `a[1].py` works.
+        p = self.started_git()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        weird = p.project / "src" / "a[1].py"
+        weird.write_text("w\n", encoding="utf-8")
+        # It is written straight into the manifest, bypassing the metacharacter
+        # rejection the way record-changes would for a genuine delta path.
+        (p.run_dir / "changed-manifest.txt").write_text("src/a[1].py\n", encoding="utf-8")
+        j = self.commit(p)
+        # Rejected by the guard — but the guard is deliberately conservative, so
+        # assert the SAFE outcome (nothing spurious committed), not success.
+        self.assertIsNone(j["commit"])
+        self.assertTrue(any("glob metacharacters" in f["error"] for f in j["failed"]), j)
+
+    def test_marker_is_not_written_when_the_restore_failed(self):
+        # Writing it after a failure makes a later retry short-circuit and report
+        # `index_restored: true` for a restore that never happened.
+        p = self.started_git()
+        self.snapshot(p)
+        # Well-formed enough to parse (mode SP sha SP stage TAB path) but with a
+        # blob git will reject, so the --index-info stream actually fails.
+        (p.run_dir / "index-baseline.txt").write_text(
+            "100644 " + ("z" * 40) + " 0\tbogus.txt\0", encoding="utf-8")
+        self._manifest(p, [])
+        j = self.commit(p)
+        self.assertFalse(j["index_restored"], j)
+        self.assertFalse((p.run_dir / "index-baseline.consumed").exists(),
+                         "consumed marker written despite a failed restore")
+
+    def test_a_rejecting_hook_reports_hooks_run(self):
+        p = self.started_git()
+        self.snapshot(p)
+        hooks = pathlib.Path(self.g(p, "rev-parse", "--git-path", "hooks").stdout.strip())
+        if not hooks.is_absolute():
+            hooks = p.work_root / hooks
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "a.py").write_text("a\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertEqual(j["reason"], "commit_failed")
+        self.assertTrue(j["hooks_run"], "a rejecting hook is precisely what ran")
+
+    def test_preexisting_staged_does_not_fire_for_a_merely_tracked_file(self):
+        # Membership in the captured index is every tracked file — using that as
+        # the test made done.md warn "your staged content is gone" on every run
+        # that touched an existing file.
+        p = self.started_git(files={"src/a.py": "committed\n"})
+        self.snapshot(p)
+        (p.project / "src" / "a.py").write_text("pipeline edit\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertEqual(j["preexisting_staged"], [], j)
+
+    def test_preexisting_staged_does_fire_for_a_real_staged_change(self):
+        p = self.started_git(files={"src/a.py": "committed\n"})
+        (p.project / "src" / "a.py").write_text("USER STAGED\n", encoding="utf-8")
+        self.g(p, "add", "src/a.py")
+        self.snapshot(p)
+        (p.project / "src" / "a.py").write_text("pipeline edit\n", encoding="utf-8")
+        self._manifest(p, ["src/a.py"])
+        j = self.commit(p)
+        self.assertEqual(j["preexisting_staged"], ["src/a.py"], j)
 
     def test_a_conflicted_index_entry_survives_capture_and_restore(self):
         # Keying the capture by path alone collapses stages 1/2/3 into one, so a

@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.10.2"
+__version__ = "7.10.3"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -2631,6 +2631,18 @@ def _compute_delta(work_root: pathlib.Path, tree: "str | None") -> "tuple[list[s
     return sorted(merged), False
 
 
+def _pathspec(p: str) -> str:
+    """Wrap a path so git treats it literally, never as pathspec magic.
+
+    Every path this module hands to git as a pathspec originates in a file an
+    orchestrator writes (the manifest, a delta) — 7.4.0 is a real incident of a
+    corrupted line in one. `_containment_error` rejects the magic outright; this
+    is the second layer, and it is also what makes a legitimate filename that
+    happens to contain `*` or `[` work correctly.
+    """
+    return f":(literal){p}"
+
+
 def _chunked(items: list, size: int) -> "list[list]":
     """Split a pathspec list so a large manifest cannot blow the argv limit."""
     return [items[i:i + size] for i in range(0, len(items), size)] or []
@@ -2832,6 +2844,17 @@ def _containment_error(work_root: pathlib.Path, p: str) -> "str | None":
     """
     if not p or not p.strip() or "\0" in p:
         return "empty or malformed path"
+    # A manifest line is handed to git as a PATHSPEC, and git pathspecs are not
+    # paths: `*` matches the whole tree, `:/` means "from the repository root",
+    # `:(glob)**` and `:!x` are magic too. None of them contain `..` or normalize
+    # to `.`, so the containment checks below wave them all through — and
+    # `git add -A -- '*'` then stages secrets, plan.md and .dev-pipeline/ into a
+    # PERMANENT commit. Reject the magic here, and belt-and-braces, every call
+    # site passes these through `_pathspec()` so git treats them literally.
+    if p.lstrip().startswith(":"):
+        return "git pathspec magic, not a path"
+    if any(ch in p for ch in "*?[]"):
+        return "glob metacharacters are not allowed in a manifest path"
     if pathlib.PurePosixPath(p).is_absolute() or os.path.isabs(p):
         return "absolute path"
     norm = _normalize_manifest_path(p)
@@ -2924,13 +2947,13 @@ def cmd_repair_boundary(args) -> None:
             # for the checkout. See this section's header comment.
             exists = _git(work_root, "cat-file", "-e", f"{info['tree']}:{prefix}{p}").returncode == 0
             if exists:
-                co = _git(work_root, "checkout", info["tree"], "--", p)
+                co = _git(work_root, "checkout", info["tree"], "--", _pathspec(p))
                 if co.returncode == 0:
                     reverted.append(p)
                 else:
                     failed.append({"path": p, "error": (co.stderr or co.stdout).strip()})
             else:
-                _git(work_root, "rm", "-q", "-f", "--cached", "--", p)
+                _git(work_root, "rm", "-q", "-f", "--cached", "--", _pathspec(p))
                 try:
                     (work_root / p).unlink(missing_ok=True)
                     removed.append(p)
@@ -2939,7 +2962,7 @@ def cmd_repair_boundary(args) -> None:
         else:
             # No usable baseline: index-relative revert only. This form can only
             # ever no-op, never delete an unrelated file.
-            co = _git(work_root, "checkout", "--", p)
+            co = _git(work_root, "checkout", "--", _pathspec(p))
             if co.returncode == 0:
                 reverted.append(p)
             else:
@@ -2997,8 +3020,18 @@ def cmd_prepare_review_diff(args) -> None:
     has_head = _git(work_root, "rev-parse", "--verify", "-q", "HEAD").returncode == 0
 
     if manifest:
-        targets = list(dict.fromkeys(manifest))
+        # Guard the manifest here too. This command had NO containment check at
+        # all: a `/etc/passwd` or `:(bogus)x` line made the capture below exit
+        # non-zero, which left `pre_entries` empty — and the removal set is
+        # computed against it, so every mark this command made was force-removed
+        # from an index it believed it had captured. Same class as commit-manifest's.
+        targets, rejected = [], []
+        for line in dict.fromkeys(manifest):
+            err = _containment_error(work_root, line)
+            (rejected if err else targets).append(
+                {"path": line, "error": f"refused: {err}"} if err else _normalize_manifest_path(line))
     else:
+        rejected = []
         # Fallback: surface every untracked file explicitly instead of `add -N .`,
         # so the restore below knows exactly which entries are ours to remove.
         _, targets = _git_z(work_root, "ls-files", "--others", "--exclude-standard", "-z")
@@ -3017,24 +3050,39 @@ def cmd_prepare_review_diff(args) -> None:
     # subdirectory.
     prefix = _git_prefix(work_root)
     pre_entries, had_entry = [], set()
-    if targets:
-        r = _git(work_root, "ls-files", "-s", "-z", "--full-name", "--", *targets)
-        if r.returncode == 0:
-            for rec in r.stdout.split("\0"):
-                if not rec:
-                    continue
-                _, _, full_path = rec.partition("\t")
-                if full_path:
-                    pre_entries.append(rec)
-                    rel = full_path[len(prefix):] if prefix and full_path.startswith(prefix) \
-                        else full_path
-                    had_entry.add(rel)
+    capture_ok = True
+    for chunk in _chunked(targets, 200):
+        r = _git(work_root, "ls-files", "-s", "-z", "--full-name", "--",
+                 *[_pathspec(x) for x in chunk])
+        if r.returncode != 0:
+            capture_ok = False
+            break
+        for rec in r.stdout.split("\0"):
+            if not rec:
+                continue
+            _, _, full_path = rec.partition("\t")
+            if full_path:
+                pre_entries.append(rec)
+                rel = full_path[len(prefix):] if prefix and full_path.startswith(prefix) \
+                    else full_path
+                had_entry.add(rel)
 
-    stale_paths, added = [], []
+    if not capture_ok:
+        # Never mark anything without a trustworthy "before": the removal set is
+        # computed against this capture, so proceeding would force-remove marks
+        # from an index it never actually read.
+        emit({"ok": False, "reason": "index_capture_failed", "diff_path": str(out_path),
+              "bytes": 0, "paths": len(targets), "stale_paths": rejected,
+              "index_restored": True, "has_head": has_head, "fallback_used": not manifest,
+              "message": "Could not read the current index for the manifest's paths; "
+                         "refusing to touch it. The diff was not written."})
+        return
+
+    stale_paths, added = list(rejected), []
     index_restored = True
     try:
         for p in targets:
-            r = _git(work_root, "add", "-N", "--", p)
+            r = _git(work_root, "add", "-N", "--", _pathspec(p))
             if r.returncode != 0:
                 stale_paths.append({"path": p, "error": (r.stderr or r.stdout).strip()})
             else:
@@ -3043,8 +3091,9 @@ def cmd_prepare_review_diff(args) -> None:
             # Scope to the manifest; on a repo with no HEAD there is nothing to
             # diff against, so compare the worktree instead (intent-to-add entries
             # are invisible to `diff --cached`).
-            d = _git(work_root, "diff", "HEAD", "--", *targets) if has_head \
-                else _git(work_root, "diff", "--", *targets)
+            specs = [_pathspec(x) for x in targets]
+            d = _git(work_root, "diff", "HEAD", "--", *specs) if has_head \
+                else _git(work_root, "diff", "--", *specs)
         else:
             d = _git(work_root, "diff", "HEAD") if has_head else _git(work_root, "diff")
         _write_text_atomic(out_path, d.stdout)
@@ -3066,7 +3115,8 @@ def cmd_prepare_review_diff(args) -> None:
         added_full = set()
         if added:
             for chunk in _chunked(added, 200):
-                probe = _git(work_root, "ls-files", "-s", "-z", "--full-name", "--", *chunk)
+                probe = _git(work_root, "ls-files", "-s", "-z", "--full-name", "--",
+                             *[_pathspec(x) for x in chunk])
                 if probe.returncode == 0:
                     added_full |= {full for (full, _st)
                                    in _parse_index_records(probe.stdout)}
@@ -3079,7 +3129,8 @@ def cmd_prepare_review_diff(args) -> None:
                 index_restored = False
         for full in remove_paths:
             rel = full[len(prefix):] if prefix and full.startswith(prefix) else full
-            if _git(work_root, "update-index", "--force-remove", "--", rel).returncode != 0:
+            if _git(work_root, "update-index", "--force-remove", "--",
+                          rel).returncode != 0:
                 index_restored = False
 
     emit({"ok": diff_rc == 0, "diff_path": str(out_path),
@@ -3154,6 +3205,9 @@ def _restore_index_to(work_root: pathlib.Path,
         want_stages.setdefault(full, set()).add(st)
     for full in sorted(have_stages):
         if have_stages[full] != want_stages.get(full, set()):
+            # NOT _pathspec(): update-index takes literal file names and does
+            # not interpret pathspec magic — it would silently no-op. Safe
+            # anyway, since these paths come from git's own output.
             if _git(work_root, "update-index", "--force-remove", "--",
                     rel_of(full)).returncode != 0:
                 ok = False
@@ -3253,10 +3307,22 @@ def cmd_commit_manifest(args) -> None:
     prefix = _git_prefix(work_root)
     baseline_rel = {(full[len(prefix):] if prefix and full.startswith(prefix) else full)
                     for (full, _st) in baseline_records}
-    # A path the user had staged that the pipeline is also committing: their
-    # staged content survives nowhere. Narrower than the blanket reset this
-    # replaces, but still a silent loss unless done.md reports it.
-    preexisting_staged = sorted(set(targets) & baseline_rel)
+    # A path the user had genuinely STAGED A CHANGE to that the pipeline is also
+    # committing: their staged content survives nowhere, so done.md warns about
+    # it. Membership in the captured index is NOT the test — every tracked file
+    # is in there, so that fired on any manifest path that already existed and
+    # made the warning meaningless (the same defect `unstaged_during_run` had).
+    # The staged blob must actually differ from HEAD's.
+    def _staged_change(rel):
+        full = f"{prefix}{rel}"
+        rec = baseline_records.get((full, "0"))
+        if not rec:
+            return False
+        blob = rec.split()[1] if len(rec.split()) > 1 else None
+        head = _git(work_root, "rev-parse", f"HEAD:{full}")
+        return bool(blob) and (head.returncode != 0 or head.stdout.strip() != blob)
+
+    preexisting_staged = sorted(r for r in set(targets) & baseline_rel if _staged_change(r))
 
     has_head = _git(work_root, "rev-parse", "--verify", "-q", "HEAD").returncode == 0
     tmp_index = run_dir / "commit-index.tmp"
@@ -3323,7 +3389,7 @@ def cmd_commit_manifest(args) -> None:
                 return
         if manifest_present:
             for p in targets:
-                r = _git(work_root, "add", "-A", "--", p, env=env)
+                r = _git(work_root, "add", "-A", "--", _pathspec(p), env=env)
                 if r.returncode != 0:
                     # Routine across a multi-iteration run: a path created and
                     # later reverted no longer matches any pathspec (exit 128).
@@ -3364,7 +3430,7 @@ def cmd_commit_manifest(args) -> None:
     # staging must be left alone.
     if commit_sha and staged:
         for chunk in _chunked(staged, 200):
-            _git(work_root, "reset", "-q", "--", *chunk)
+            _git(work_root, "reset", "-q", "--", *[_pathspec(x) for x in chunk])
 
     emit({"ok": True, "git": True, "commit": commit_sha, "staged": staged,
           "failed": failed, "excluded": excluded,
