@@ -222,13 +222,15 @@ class Pipeline:
 
     # -- setup -------------------------------------------------------------
 
-    def init(self, tdd=None, plan_text=None, worktree=False, expect_success=True):
+    def init(self, tdd=None, plan_text=None, worktree=False, expect_success=True,
+             allow_dirty=False):
         """Run driver init. `tdd` (if given) is baked into the config's
         driver.tdd_mode — the per-run --tdd/--no-tdd flags were removed in 5.0.0.
         `plan_text` overrides the default valid plan body. `worktree` passes
         --worktree through. `expect_success=False` returns the raw CompletedProcess
         instead of asserting success and returning its parsed JSON — for tests
-        exercising an expected init failure (e.g. --worktree without a git repo)."""
+        exercising an expected init failure (e.g. --worktree without a git repo).
+        `allow_dirty` passes --allow-dirty through (8.0.0's clean-tree gate)."""
         if tdd is not None:
             self._config.setdefault("driver", {})["tdd_mode"] = tdd
         tdd_eff = self._config.get("driver", {}).get("tdd_mode", True)
@@ -244,6 +246,8 @@ class Pipeline:
                 "--project", str(self.project)]
         if worktree:
             args.append("--worktree")
+        if allow_dirty:
+            args.append("--allow-dirty")
         proc = run_driver(*args)
         if not expect_success:
             return proc
@@ -5287,6 +5291,23 @@ class TestPrepareReviewDiff(GitBookkeepingTestCase):
         self.assertTrue(j["ok"])
         self.assertIn("new file", out.read_text(encoding="utf-8"))
 
+    def test_diff_paths_are_work_root_relative_in_a_subdirectory_project(self):
+        # 8.0.0: without --relative git writes the header repository-root-relative
+        # ("sub/tests/..."), while test_paths and the manifest are work_root-
+        # relative ("tests/..."). The reviewer has no Bash and quotes this path in
+        # its finding, so the mismatch silently misroutes test findings — see
+        # TestReviewFindingPathNamespace below for the consequence.
+        p = self.started_git()
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "test_new.py").write_text("def test_x():\n    pass\n",
+                                                         encoding="utf-8")
+        out = p.run_dir / "changes.diff"
+        self._manifest(p, ["tests/test_new.py"])
+        self.assertTrue(self._prepare(p, "--out", str(out))["ok"])
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("a/tests/test_new.py", text)
+        self.assertNotIn(f"a/{self.SUBDIR}/tests/test_new.py", text)
+
     def test_preserves_content_the_user_had_staged(self):
         # `git reset -- <path>` resets that entry to HEAD, DESTROYING whatever the
         # user had staged; the old no-manifest branch's bare `git reset` destroyed
@@ -5389,6 +5410,162 @@ class TestPrepareReviewDiff(GitBookkeepingTestCase):
         self._manifest(p, [])
         j = self._prepare(p)
         self.assertEqual(j["diff_path"], str(p.run_dir / "echoed.diff"))
+
+
+class TestReviewFindingPathNamespace(GitBookkeepingTestCase):
+    """The review gate's routing, in the SUBDIRECTORY layout (8.0.0).
+
+    Every other review-routing test runs on a non-git pipeline where work_root IS
+    the repository root, so the two path namespaces coincide and the bug these
+    cover cannot appear. Here they diverge, which is the real deployment shape
+    the git-bookkeeping suites already assume.
+
+    The consequence of getting this wrong is not a bad error message: a test-file
+    finding routed to the implementor can NEVER be fixed (the boundary guard
+    walls it off from test files), so it survives every remaining review
+    iteration and the run ends in `failed` instead of `done`.
+    """
+
+    def _to_review(self, p):
+        p.write_test_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "red_test")
+        p.write_red_test_result(status="fail", failure_type="code")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        p.write_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+        p.write_test_result(status="pass")
+        self.assertEqual(p.advance().json["next_state"], "review")
+
+    def test_work_root_relative_test_finding_routes_to_test_implementation(self):
+        # The path prepare-review-diff now emits, matched against test_paths as-is.
+        p = self.started_git()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention",
+                              findings=[finding(severity="critical",
+                                                file="tests/test_foo.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test_implementation")
+        self.assertEqual(r.json["directive"], "run_test_implementor")
+
+    def test_repo_root_relative_test_finding_still_routes_to_test_implementation(self):
+        # The defensive half: a reviewer that quotes a repository-root-relative
+        # path anyway — a runner discovering changes from the working tree rather
+        # than from changes.diff (a codex reviewer is explicitly not manifest-
+        # scoped), or one that "helpfully" rebuilds the path — must not be able to
+        # strand the run.
+        p = self.started_git()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention",
+                              findings=[finding(severity="critical",
+                                                file=f"{self.SUBDIR}/tests/test_foo.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test_implementation")
+        self.assertEqual(r.json["directive"], "run_test_implementor")
+
+    def test_production_finding_is_not_dragged_into_the_test_namespace(self):
+        # Guard against over-stripping: production findings must still reach the
+        # implementor in this layout, in both spellings.
+        for path in ("src/foo.py", f"{self.SUBDIR}/src/foo.py"):
+            with self.subTest(path=path):
+                p = self.started_git()
+                self._to_review(p)
+                p.write_review_result(verdict="needs-attention",
+                                      findings=[finding(severity="critical", file=path)])
+                r = p.advance()
+                self.assertEqual(r.json["next_state"], "implementation")
+                self.assertEqual(r.json["directive"], "run_implementor")
+
+
+class TestInitCleanTreeGate(GitBookkeepingTestCase):
+    """8.0.0: `init` refuses to start on a dirty tracked tree.
+
+    The pipeline's commit stages manifest paths as WHOLE FILES, so an
+    uncommitted edit to a file the pipeline also touches is committed with the
+    run's own work. The delta cannot see it (snapshot-baseline folds pre-run
+    edits into the baseline by design), so `init` is the only place it can be
+    caught at all.
+    """
+
+    def dirty(self, p, rel="src/user.py", content="USER EDIT\n"):
+        (p.project / rel).write_text(content, encoding="utf-8")
+
+    def test_refuses_to_start_with_uncommitted_tracked_changes(self):
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        self.dirty(p)
+
+        proc = p.init(expect_success=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("src/user.py", proc.stderr)
+        self.assertIn("--allow-dirty", proc.stderr)
+        # No partial run: the same "a rejected init leaves nothing on disk"
+        # contract the config/plan-body checks already have.
+        self.assertFalse((p.project / ".dev-pipeline" / "runs").exists())
+        self.assertFalse((p.project / ".dev-pipeline" / "latest").exists())
+
+    def test_unrelated_dirt_elsewhere_in_the_repo_does_not_block(self):
+        # The gate is subtree-scoped: only a file that could reach THIS run's
+        # manifest matters. Repo-wide here would block a monorepo run over an
+        # edit in a package the pipeline never touches.
+        p = self.git_pipeline()
+        outside = p.repo_root / "other"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "unrelated.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (outside / "unrelated.py").write_text("EDITED OUTSIDE THE PROJECT\n", encoding="utf-8")
+
+        p.init()   # asserts success internally
+        self.assertTrue((p.run_dir / "state.json").exists())
+
+    def test_allow_dirty_proceeds_and_records_the_dirty_set(self):
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        self.dirty(p)
+
+        p.init(allow_dirty=True)
+        recorded = (p.run_dir / "dirty-at-start.txt").read_text(encoding="utf-8").split()
+        # WORK_ROOT-relative, so it can be intersected with the manifest directly
+        # — not the "sub/src/user.py" that `status --porcelain` prints.
+        self.assertEqual(recorded, ["src/user.py"])
+
+    def test_clean_tree_records_no_dirty_file(self):
+        p = self.started_git(files={"src/keep.py": "COMMITTED\n"})
+        self.assertFalse((p.run_dir / "dirty-at-start.txt").exists())
+
+    def test_non_git_project_is_not_gated(self):
+        p = self.make_pipeline()   # plain temp dir, no git
+        p.init()
+        self.assertTrue((p.run_dir / "state.json").exists())
+
+    def test_worktree_run_warns_instead_of_blocking(self):
+        # A --worktree checkout is created from HEAD, so the user's uncommitted
+        # edits are never in work_root and cannot be swallowed by the commit —
+        # the gate's whole reason is absent, so it must not fire. The dirty tree
+        # does still block `done`'s fast-forward, which is a repo-wide check with
+        # a different remedy, so that is warned about here and enforced there.
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.project / "src" / "user.py").write_text("USER EDIT\n", encoding="utf-8")
+
+        proc = p.init(worktree=True, expect_success=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("WARNING", proc.stderr)
+        self.assertIn("project_root_dirty", proc.stderr)
+        # No dirty set is recorded for a worktree run — there is no overlap for
+        # commit-manifest to report, and listing paths this run never saw dirty
+        # would be actively misleading.
+        run_dir = pathlib.Path(proc.json["run_dir"])
+        self.assertFalse((run_dir / "dirty-at-start.txt").exists())
 
 
 class TestCommitManifest(GitBookkeepingTestCase):

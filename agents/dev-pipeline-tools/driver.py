@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 # Single source of truth for the dev-pipeline version. driver.py is the only
 # executable copied into installs, so install.sh and state.json read this value
 # rather than maintaining their own copy.
-__version__ = "7.11.0"
+__version__ = "8.0.0"
 
 SCHEMA_DIR = pathlib.Path(__file__).parent / "schemas"
 # Config template, co-located with driver.py (install.sh copies it next to this
@@ -917,6 +917,25 @@ def matches_test_paths(path: str, test_paths: list) -> bool:
     return any(re.match(glob_to_regex(g), path) for g in test_paths)
 
 
+def _strip_repo_prefix(path: str, prefix: str) -> str:
+    """Re-express a repository-root-relative path in work_root's namespace.
+
+    `prefix` is `_git_prefix(work_root)` — "" when work_root IS the repository
+    root (then this is a no-op), else e.g. "proj/". Only used to make an
+    externally-supplied path (a reviewer finding) comparable to `test_paths`;
+    the driver's own delta/manifest paths are already work_root-relative.
+
+    Deliberately conservative: it strips at most one leading prefix and returns
+    the input unchanged when there is nothing to strip, so a legitimate
+    work_root-relative path that merely happens to begin with the prefix's
+    letters is not mangled (the trailing "/" in a git prefix makes that
+    collision require a real directory of the same name nested inside itself).
+    """
+    if prefix and path.startswith(prefix):
+        return path[len(prefix):]
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Subcommand: init
 # ---------------------------------------------------------------------------
@@ -984,6 +1003,41 @@ def cmd_init(args) -> None:
     if latest_link.exists() and not latest_link.is_symlink() and latest_link.is_dir():
         die(f"Cannot create 'latest' symlink: {latest_link} is a directory. Remove it manually.")
 
+    # Clean-tree gate. The pipeline's own commit stages MANIFEST PATHS as whole
+    # files (`git add -A -- <path>`), so an uncommitted edit the user already had
+    # in a file the pipeline also touches is committed along with the pipeline's
+    # work, under the pipeline's message — and the reviewer grades it as pipeline
+    # output. The delta cannot see this (snapshot-baseline absorbs pre-run edits
+    # into the baseline by design), so nothing downstream can warn about it;
+    # refusing here is the only place it can be caught. Scoped to project_dir's
+    # own subtree — an edit elsewhere in a monorepo cannot reach the manifest.
+    #
+    # It does NOT apply to a --worktree run: that checkout is created from HEAD,
+    # so the user's uncommitted edits are not in work_root and nothing can
+    # swallow them. Blocking there would be enforcing a rule whose reason is
+    # absent. A dirty project_root still matters to such a run — `done`'s
+    # fast-forward needs it clean — but that is a different (repo-wide) check
+    # with a different remedy, so it is the advisory warning below instead.
+    worktree_requested = getattr(args, "worktree", False)
+    dirty_at_start = []
+    if _is_git_repo(project_dir):
+        dirty_at_start = _tracked_dirty_paths(project_dir, subtree_only=True)
+    if dirty_at_start and not worktree_requested and not getattr(args, "allow_dirty", False):
+        listed = "\n".join(f"    {p}" for p in dirty_at_start[:20])
+        more = (f"\n    … and {len(dirty_at_start) - 20} more"
+                if len(dirty_at_start) > 20 else "")
+        die(f"{project_dir} has uncommitted changes to tracked files (paths are "
+            f"repository-root-relative):\n{listed}{more}\n\n"
+            "If the pipeline edits any of these files, your uncommitted work is "
+            "committed with it, under the pipeline's commit message.\n"
+            "Commit them, stash them, or re-run with --allow-dirty to accept that.")
+    if dirty_at_start and not worktree_requested:
+        sys.stderr.write(
+            "[dev-pipeline] --allow-dirty: starting with uncommitted changes to "
+            f"{len(dirty_at_start)} tracked file(s). Any of them the pipeline also "
+            "edits will be committed with the run's own changes; `done` reports "
+            "the overlap as preexisting_dirty.\n")
+
     # --worktree preconditions that don't depend on rid (so they run before ANY
     # claim): project_dir must be inside a git repo with an existing commit.
     git_root = None
@@ -995,6 +1049,20 @@ def cmd_init(args) -> None:
         if head_check.returncode != 0:
             die(f"--worktree requires an existing commit in {project_dir} — the "
                 "repository has no HEAD yet. Make an initial commit and retry.")
+        # Advisory only, deliberately not a die(): `done`'s fast-forward needs
+        # project_root clean REPO-WIDE (finalize-worktree's own scope), which is
+        # stricter than the gate above and would otherwise surface for the first
+        # time after the whole run has been paid for. Warning instead of blocking
+        # leaves the user the entire run to tidy up, and finalize-worktree stays
+        # the real check.
+        wt_dirty = _tracked_dirty_paths(project_dir)
+        if wt_dirty:
+            sys.stderr.write(
+                "[dev-pipeline] WARNING: --worktree run, but "
+                f"{project_dir} has {len(wt_dirty)} uncommitted tracked file(s) "
+                "somewhere in the repository. As things stand, `done` will stop "
+                "with project_root_dirty instead of merging this run back. Commit "
+                "or stash them before the run finishes.\n")
 
     # Claim a run_dir atomically: reserve_run_id only PROBES for a free rid, so a
     # concurrent init could still win the race between the probe and this mkdir
@@ -1122,6 +1190,23 @@ def cmd_init(args) -> None:
         (run_dir / "attempts.md").write_text(
             "# Attempt History\n\n_No attempts recorded yet._\n", encoding="utf-8"
         )
+
+        # Record what was already dirty so commit-manifest can name the overlap
+        # (--allow-dirty runs only; the gate above means it is otherwise empty).
+        # Written in the WORK_ROOT namespace, because that is what the manifest
+        # it will be intersected with uses — _tracked_dirty_paths returns
+        # repository-root-relative paths, which for a subdirectory project_root
+        # are a different spelling of the same file.
+        #
+        # Skipped entirely under --worktree: that checkout is created from HEAD,
+        # so the user's uncommitted edits are not in work_root at all and no
+        # overlap is possible. Writing the list anyway would flag paths whose
+        # dirty content this run never saw.
+        if dirty_at_start and worktree_branch is None:
+            wr_prefix = _git_prefix(project_dir)
+            _write_text_atomic(
+                run_dir / "dirty-at-start.txt",
+                "".join(f"{_strip_repo_prefix(p, wr_prefix)}\n" for p in dirty_at_start))
 
         success = True
     finally:
@@ -1798,8 +1883,21 @@ def cmd_advance(args) -> None:
                 # the test_implementation detour.
                 blocking = blocking_findings(result, rbs)
                 test_paths = cfg.get("llm", {}).get("test_implementor", {}).get("test_paths", [])
+                # `test_paths` is work_root-relative, so a finding's path must be
+                # too. prepare-review-diff's `--relative` is what normally
+                # guarantees that, but a reviewer is not obliged to quote the diff
+                # header verbatim, and a runner that discovers changes from the
+                # working tree itself (a codex reviewer — see AGENTS.md, it is not
+                # manifest-scoped) never reads that diff at all. Strip the
+                # repository prefix as a second line of defence: misrouting a
+                # test-file finding to the implementor is unrecoverable, since it
+                # cannot edit test files and the finding then survives every
+                # remaining review iteration.
+                prefix = _git_prefix(_run_work_root(run_dir))
                 touches_tests = state.get("tdd_mode", False) and any(
-                    f.get("file") and matches_test_paths(f["file"], test_paths) for f in blocking
+                    f.get("file")
+                    and matches_test_paths(_strip_repo_prefix(f["file"], prefix), test_paths)
+                    for f in blocking
                 )
                 target = "test_implementation" if touches_tests else "implementation"
                 directive = "run_test_implementor" if touches_tests else "run_implementor"
@@ -3320,6 +3418,18 @@ def cmd_prepare_review_diff(args) -> None:
     `ls-files -s` and restored via `update-index --index-info`; paths that had no
     entry (ours) are force-removed. Best-effort, not a guarantee: a SIGKILL
     between the `add -N` and the restore still leaves the marks behind.
+
+    `--relative` is load-bearing, not cosmetic. Without it git writes the diff
+    header repository-root-relative, while the manifest, `test_paths` and every
+    boundary check speak work_root-relative — so whenever work_root is a strict
+    subdirectory of the repo the reviewer reads `proj/tests/t.py` and reports a
+    finding against that path. `cmd_advance`'s review branch then asks whether it
+    matches `tests/**`, gets False, and routes a TEST-file finding to the
+    implementor, which is walled off from test files and can never resolve it —
+    the run burns its whole review budget and lands in `failed`. `collect-delta`
+    already passes `--relative` for the same reason; this call was the one place
+    left out. It also scopes the no-manifest fallback diff to work_root's own
+    subtree, which is correct: the pipeline never edits outside work_root.
     """
     run_dir = pathlib.Path(args.run).resolve()
     if not run_dir.exists():
@@ -3417,10 +3527,11 @@ def cmd_prepare_review_diff(args) -> None:
             # diff against, so compare the worktree instead (intent-to-add entries
             # are invisible to `diff --cached`).
             specs = [_pathspec(x) for x in targets]
-            d = _git(work_root, "diff", "HEAD", "--", *specs) if has_head \
-                else _git(work_root, "diff", "--", *specs)
+            d = _git(work_root, "diff", "HEAD", "--relative", "--", *specs) if has_head \
+                else _git(work_root, "diff", "--relative", "--", *specs)
         else:
-            d = _git(work_root, "diff", "HEAD") if has_head else _git(work_root, "diff")
+            d = _git(work_root, "diff", "HEAD", "--relative") if has_head \
+                else _git(work_root, "diff", "--relative")
         _write_text_atomic(out_path, d.stdout)
         diff_rc = d.returncode
     finally:
@@ -3581,7 +3692,8 @@ def cmd_commit_manifest(args) -> None:
         # NOT a die(): states/done.md deliberately continues through the
         # retrospective / self-evolution / next-steps for a non-git project.
         emit({"ok": True, "git": False, "commit": None, "staged": [], "failed": [],
-              "excluded": [], "preexisting_staged": [], "manifest_present": False,
+              "excluded": [], "preexisting_staged": [], "preexisting_dirty": [],
+              "manifest_present": False,
               "all_paths_failed": False, "hooks_run": False, "index_restored": True,
               "reason": "not_a_git_repo",
               "message": "work_root is not a git repository — commit skipped."})
@@ -3649,6 +3761,19 @@ def cmd_commit_manifest(args) -> None:
 
     preexisting_staged = sorted(r for r in set(targets) & baseline_rel if _staged_change(r))
 
+    # Paths the user was already editing when `init` ran (--allow-dirty runs
+    # only; the clean-tree gate means the file is absent otherwise). Committing a
+    # manifest path stages the whole file, so for anything in this intersection
+    # the user's uncommitted work goes into THIS commit. Nothing else can report
+    # it: the delta never saw those edits, because snapshot-baseline folded them
+    # into the baseline before the first role ran.
+    dirty_file = run_dir / "dirty-at-start.txt"
+    dirty_at_start = set()
+    if dirty_file.exists():
+        dirty_at_start = {ln.strip() for ln in
+                          dirty_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    preexisting_dirty = sorted(set(targets) & dirty_at_start)
+
     has_head = _git(work_root, "rev-parse", "--verify", "-q", "HEAD").returncode == 0
     tmp_index = run_dir / "commit-index.tmp"
     if tmp_index.exists():
@@ -3697,6 +3822,7 @@ def cmd_commit_manifest(args) -> None:
         emit({"ok": False, "git": True, "reason": reason, "message": message,
               "commit": None, "staged": staged, "failed": failed,
               "excluded": excluded, "preexisting_staged": preexisting_staged,
+              "preexisting_dirty": preexisting_dirty,
               "unstaged_during_run": unstaged_during_run,
               "manifest_present": manifest_present,
               "all_paths_failed": bool(manifest) and not staged,
@@ -3760,6 +3886,7 @@ def cmd_commit_manifest(args) -> None:
     emit({"ok": True, "git": True, "commit": commit_sha, "staged": staged,
           "failed": failed, "excluded": excluded,
           "preexisting_staged": preexisting_staged,
+          "preexisting_dirty": preexisting_dirty,
           "unstaged_during_run": unstaged_during_run,
           "manifest_present": manifest_present,
           "all_paths_failed": bool(manifest) and not staged,
@@ -3988,8 +4115,20 @@ def cmd_sync_skill_mirror(args) -> None:
           "message": f"Mirror re-synced from {source}."})
 
 
-def _tracked_dirty_paths(root: pathlib.Path) -> list:
+def _tracked_dirty_paths(root: pathlib.Path, subtree_only: bool = False) -> list:
     """Tracked, uncommitted paths under `root`, repository-root-relative.
+
+    `subtree_only` limits the scan to `root`'s own subtree (`-- .`) instead of
+    the whole repository. The two callers want genuinely different scopes and
+    both are correct for their job: `finalize-worktree` merges into
+    project_root's checkout, so ANY tracked edit anywhere in the repo blocks a
+    fast-forward and the default repo-wide scan is what merge safety requires;
+    `init`'s clean-tree gate only guards against the pipeline's own commit
+    swallowing a user edit, which can only happen to a file under work_root, so
+    scanning repo-wide there would block a monorepo run over an edit in an
+    unrelated package. The returned paths stay repository-root-relative in both
+    modes — that is the namespace `status --porcelain` emits, and it is NOT the
+    work_root-relative namespace the manifest and test_paths use.
 
     `--untracked-files=no` is deliberate: a `--plan <path>`-supplied plan.md may
     sit untracked in project_root and would otherwise fail this on every run.
@@ -4002,7 +4141,8 @@ def _tracked_dirty_paths(root: pathlib.Path) -> list:
     `.dev-pipeline/worktrees/<run_id>` inside project_root — visible to git. Left
     in, that makes this check fail permanently for such a project.
     """
-    r = _git(root, "status", "--porcelain", "--untracked-files=no", "-z")
+    scope = ["--", "."] if subtree_only else []
+    r = _git(root, "status", "--porcelain", "--untracked-files=no", "-z", *scope)
     paths = []
     records = r.stdout.split("\0")
     i = 0
@@ -5105,7 +5245,7 @@ DRIVER CLI
 ----------
   bootstrap-config Seed .dev-pipeline/dev-pipeline.config.json (runners left unconfigured)
   apply-config     Merge a values file into config.json (validated, atomic; --update-config)
-  init             Create a new run from a plan + config   [--worktree]
+  init             Create a new run from a plan + config   [--worktree] [--allow-dirty]
   advance          Compute and apply the next state transition
   resume           Re-emit the current state's landing echo to continue an interrupted run
   cleanup-worktree Remove a --worktree run's checkout + branch (no-op if not a worktree run)
@@ -5202,6 +5342,7 @@ def main() -> None:
     p_init.add_argument("--config")
     p_init.add_argument("--project")
     p_init.add_argument("--worktree", action="store_true")
+    p_init.add_argument("--allow-dirty", action="store_true")
 
     p_adv = sub.add_parser("advance")
     p_adv.add_argument("--run", required=True)

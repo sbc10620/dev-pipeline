@@ -8,8 +8,8 @@ outside `SKILL.md` because it is needed on exactly one invocation path, and
 dev-pipeline — turn a goal into a plan and run the (TDD) test → implement → review loop
 
 Usage:
-  /dev-pipeline --request "<what to build>" [--auto-run] [--worktree]
-  /dev-pipeline --plan <path-to-plan.md>    [--auto-run] [--worktree]
+  /dev-pipeline --request "<what to build>" [--auto-run] [--worktree] [--allow-dirty]
+  /dev-pipeline --plan <path-to-plan.md>    [--auto-run] [--worktree] [--allow-dirty]
   /dev-pipeline --update-config [<path-to-plan.md>]
   /dev-pipeline --plan-review <path-to-plan.md>
   /dev-pipeline --resume [<run_dir>]
@@ -24,6 +24,9 @@ Parameters:
   --resume [<run_dir>]      Continue an interrupted run (default .dev-pipeline/latest).
   --auto-run                Skip the post-plan approval gate; run end-to-end.
   --worktree                Isolate this run in a git worktree + branch; auto-merged on done.
+  --allow-dirty             Start despite uncommitted changes to tracked files. Any such
+                            file the pipeline also edits is committed with the run's
+                            changes; `done` lists the overlap as preexisting_dirty.
   --help                    Show this message.
 
 Workflow (TDD, default):

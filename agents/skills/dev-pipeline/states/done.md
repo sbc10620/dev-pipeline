@@ -15,6 +15,7 @@
   - `failed` → paths that could not be staged, each with git's own error text. **Relay every one in full.** This is normal and NOT fatal on its own: a multi-iteration run legitimately reverts files it created, and each such path fails here. For a path whose error says `refused:`, the driver rejected it as unsafe (it escaped `work_root`) — that one is worth a closer look. For a path containing embedded whitespace, add a one-line note that it may be several paths concatenated by a shell-quoting bug.
   - `all_paths_failed: true` → **no commit was made**; every manifest path failed to stage. Tell the user plainly: "If this run legitimately reverted everything it produced, that's fine; if not, the manifest may be corrupted (see the failures above) — inspect `<run_dir>/changed-manifest.txt` before re-running." Do not report the run as a silent no-op.
   - `preexisting_staged` (non-empty) → **warn the user**: they had staged their own changes to these paths and the pipeline has now committed its own version, so their staged content is gone. List the paths.
+  - `preexisting_dirty` (non-empty) → **warn the user**: this run started with `--allow-dirty`, and these are files they were already editing that the pipeline also touched — so **their uncommitted work went into this commit** alongside the pipeline's, under its message. List the paths and note they can split it with `git reset --soft HEAD~1` if they want the two separated. (Empty or absent on every normal run: `init` refuses a dirty tree without `--allow-dirty`.)
   - `unstaged_during_run` (non-empty) → **tell the user**: these were staged after the run began and have been unstaged (the files themselves are untouched). The pipeline's own staging and the paths it just committed are already filtered out, so what remains is most likely theirs. List the paths.
   - `index_restored: false` → tell the user the index may not have been fully restored.
 
@@ -71,7 +72,7 @@
 
 **Checklist:**
 - [ ] `commit-manifest` called (or `git: false` reported and the state continued anyway)
-- [ ] Every `failed` path relayed in full, `all_paths_failed` reported as "no commit was made", and any `preexisting_staged` / `index_restored: false` warned about — never silently swallowed
+- [ ] Every `failed` path relayed in full, `all_paths_failed` reported as "no commit was made", and any `preexisting_staged` / `preexisting_dirty` / `index_restored: false` warned about — never silently swallowed
 - [ ] (worktree run) `states/done-worktree.md` followed and its checklist satisfied
 - [ ] Retrospective output with the orchestrator model and a section per state that ran (TDD states included only when tdd_mode)
 - [ ] Self-evolution skipped or done conservatively (mirror re-synced and committed separately via `sync-skill-mirror`, against `project_root`, if any change)

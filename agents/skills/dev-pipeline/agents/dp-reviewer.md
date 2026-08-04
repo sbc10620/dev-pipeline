@@ -95,6 +95,7 @@ Output **only** the following JSON, placed exactly where your prompt's output in
 - `verdict` is exactly one of `approve` or `needs-attention` (see Step 3).
 - Each finding's `severity` is exactly one of `critical`, `high`, `medium`, or `low` — choose the single level that best fits the finding.
 - `findings` must be an array (empty array `[]` if verdict is `approve`).
+- `file` must be the path **exactly as the `changes_diff` writes it** — copy it from the diff header, do not rebuild it, absolutize it, or prepend a directory you inferred from elsewhere. The pipeline matches this string against configured path globs to decide which role fixes the finding, so a re-spelled path silently routes your finding to a role that cannot act on it.
 - `line_start` and `line_end` must be integers ≥ 1, or null if the finding is not line-specific.
 - `confidence` must be a number between 0.0 and 1.0.
 - Do not add any key not shown above.

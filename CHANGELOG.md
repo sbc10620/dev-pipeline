@@ -9,6 +9,75 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [8.0.0] - 2026-08-04
+
+Two defects that the 384-test deterministic suite passed straight over. Both were
+reproduced before being fixed, and each new test was confirmed to fail without its fix.
+
+### Fixed — a review finding could strand a run short of `done` (routing)
+
+`prepare-review-diff` ran `git diff HEAD` **without `--relative`**, so the diff header
+was repository-root-relative while the manifest, `test_paths` and every boundary check
+are `work_root`-relative. Wherever `project_root` is a strict subdirectory of the repo
+those namespaces diverge:
+
+```
+manifest / test_paths : tests/test_a.py
+reviewer's diff       : proj/tests/test_a.py
+```
+
+The reviewer has no Bash and sees only that diff, so it quotes the second spelling in
+its finding. `cmd_advance` asks whether the path matches `test_paths`, gets `False`, and
+routes a **test-file** finding to the implementor — which the boundary guard forbids
+from editing test files. The finding then survives every remaining review iteration and
+the run ends in `failed` rather than `done`. It is not reachable when the repository
+root and `project_root` coincide, which is why nothing caught it.
+
+- `prepare-review-diff` now passes `--relative` on all four of its diff invocations,
+  matching what `collect-delta` has always done.
+- `cmd_advance`'s review branch additionally strips `_git_prefix(work_root)` from each
+  finding's `file` (new `_strip_repo_prefix` helper) — a second line of defence for a
+  reviewer that re-spells the path, or a codex runner that discovers changes from the
+  working tree and never reads `changes.diff` at all.
+- `dp-reviewer.md` now states that `file` must be copied from the diff header verbatim,
+  and says why: the pipeline routes the finding on that string.
+
+**Behavior change:** with no manifest present, the fallback diff is now scoped to
+`work_root`'s subtree instead of the whole repository. The pipeline never edits outside
+`work_root`, so this narrows the fallback to what it was always meant to cover.
+
+### Added — `init` refuses to start on a dirty tracked tree (BREAKING)
+
+The manifest scopes the commit to the *paths* the pipeline produced, but
+`commit-manifest` stages each one as a **whole file**. An uncommitted edit the user
+already had in a file the pipeline also touches was therefore committed with the
+pipeline's work, under its message, and reviewed as pipeline output — with no warning
+anywhere, because `snapshot-baseline` folds pre-run edits into the baseline by design,
+so no delta ever sees them. `SKILL.md` claimed the opposite; that text is corrected.
+
+- `cmd_init` now refuses when `project_root`'s own subtree has uncommitted changes to
+  tracked files, listing them, before it claims a `run_dir` — so a refused init still
+  leaves nothing on disk. **`--allow-dirty` overrides it.**
+- Scope is deliberately the **subtree**, not the repository: only a file that can reach
+  this run's manifest matters, and a repo-wide check would block a monorepo run over an
+  edit in a package the pipeline never touches. `_tracked_dirty_paths` grew a
+  `subtree_only` parameter; `finalize-worktree`'s repo-wide calls are unchanged.
+- `--allow-dirty` records the dirty set to `<run_dir>/dirty-at-start.txt`
+  (work_root-relative). `commit-manifest` intersects it with the manifest and reports
+  `preexisting_dirty` — the paths whose pre-existing user edits went into the commit.
+  `states/done.md` relays it. Not written for a `--worktree` run (that checkout comes
+  from `HEAD`, so no overlap is possible) or a non-git project.
+- **`--worktree` runs are warned, not blocked.** That checkout comes from `HEAD`, so the
+  user's uncommitted edits are never in `work_root` and cannot be swallowed — the gate's
+  reason is absent, so it does not fire. A dirty `project_root` still blocks `done`'s
+  fast-forward, which is a repo-wide check with a different remedy, so `init --worktree`
+  warns about that instead — advisory, never blocking. Without it, that condition
+  surfaced for the first time at `done`, after the whole run had been paid for.
+
+**Upgrading:** a project that habitually ran with uncommitted changes now needs a clean
+tree, or `--allow-dirty` (surfaced as `/dev-pipeline … --allow-dirty`). The SKILL is
+instructed never to add that flag on the user's behalf.
+
 ## [7.11.0] - 2026-08-03
 
 Token-cost work, in the two places a run actually spends: the orchestrator's context
