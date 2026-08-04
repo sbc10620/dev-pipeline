@@ -11,7 +11,7 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
   The driver resolves the output path from the same echo you were given, scopes the diff to the pipeline's manifest when present (so unrelated/untracked files are not reviewed), marks new files intent-to-add **one path at a time** so they show as `new file` hunks (a plain `diff HEAD` omits untracked files — the reviewer has no Bash and sees only this diff), and restores the index afterwards. Read the JSON:
   - `stale_paths` — manifest entries that could not be marked (created then later reverted). Non-fatal; the diff still covers everything else.
   - `index_restored: false` → **tell the user**: intent-to-add marks may still be in `work_root`'s index. This is best-effort, not a guarantee — a process kill between the mark and the restore can leave them behind.
-  - `fallback_used: true` → no manifest was present, so the diff is repo-wide rather than pipeline-scoped.
+  - `fallback_used: true` → no manifest was present, so the diff covers everything under `work_root` rather than only the pipeline's own changes.
 
 - [Step 2] **Run the reviewer — unconditionally.** Run it every time you land in this state, no matter what the landing echo did or did not contain: a present field, a missing field, an empty array is never evidence the reviewer doesn't need dispatching.
   ```bash

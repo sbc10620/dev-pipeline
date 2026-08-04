@@ -11,6 +11,8 @@ Read the JSON:
 - `ok: true`, `restored: false` → nothing to restore. `reason` says why: `not_a_git_repo`, `no_capture` (the run never reached an authoring stage), or `already_restored` (a previous pass through this state already did it — leaving the index alone is correct, since anything staged since is the user's). Not an error.
 - `ok: false`, `reason: "restore_failed"` → tell the user the index could not be fully restored and to inspect `git status` in the echoed `work_root`; the pipeline's staging may still be there. Continue reporting the failure below either way.
 
+**Then tell the user the run's edits are still in the working tree, and what that means for the next run.** `restore-index` puts the *index* back but deliberately leaves the files alone — the failed run's partial code is still in `work_root`, which is usually what you want for debugging. But since 8.0.0 `driver init` **refuses to start on a dirty tracked tree**, so the next `/dev-pipeline` run will stop and list exactly those files. Say so up front, and give them the choice: keep the work (commit it), discard it (`git -C <work_root> restore <paths>`), or stash it. **Do not offer `--allow-dirty` as the easy way past this** — here it means "fold the failed run's leftovers into the next run's commit", which is almost never what they want; mention it only if they ask to keep the partial work in place.
+
 **Worktree run (echoed `worktree_branch` is set):** do **not** merge or clean up. Unlike `done.md`, a failed run's worktree + branch are **preserved as-is** for debugging — the failure is likely visible in the worktree's own state (partial edits, a failing test run, etc.), and auto-discarding it would destroy that evidence. Tell the user where it lives (the echoed `work_root`) and how to remove it once they're done: `python3 <driver_path> cleanup-worktree --run <run_dir>` (safe — it only force-removes the worktree checkout and safe-deletes the branch if it's already merged elsewhere; it never merges anything itself).
 
 **`halt_reason: "environment"`**
@@ -22,7 +24,7 @@ Stop immediately. Report:
   > - Are all dependencies (including the test framework) installed?
   > - Is the toolchain (compiler, runtime, etc.) available?
   > - Are `build_instruction` / `install_instruction` / `test_instruction` in `.dev-pipeline/dev-pipeline.config.json` correct?
-  > After fixing, restart the pipeline."
+  > After fixing, deal with this run's leftover edits (above) and restart the pipeline."
 
   Do **not** edit `.dev-pipeline/dev-pipeline.config.json` yourself to "fix" the instructions and retry — surface the proposed change and let the user apply it (Global Rule 10).
 

@@ -11,8 +11,9 @@ The version is defined in one place — `__version__` in
 
 ## [8.0.0] - 2026-08-04
 
-Two defects that the 384-test deterministic suite passed straight over. Both were
-reproduced before being fixed, and each new test was confirmed to fail without its fix.
+Two defects that the 389-test deterministic suite passed straight over, plus the
+findings of an adversarial review of the first fix. Everything here was reproduced
+before being fixed, and each new test was confirmed to fail without its fix.
 
 ### Fixed — a review finding could strand a run short of `done` (routing)
 
@@ -35,12 +36,17 @@ root and `project_root` coincide, which is why nothing caught it.
 
 - `prepare-review-diff` now passes `--relative` on all four of its diff invocations,
   matching what `collect-delta` has always done.
-- `cmd_advance`'s review branch additionally strips `_git_prefix(work_root)` from each
-  finding's `file` (new `_strip_repo_prefix` helper) — a second line of defence for a
-  reviewer that re-spells the path, or a codex runner that discovers changes from the
-  working tree and never reads `changes.diff` at all.
-- `dp-reviewer.md` now states that `file` must be copied from the diff header verbatim,
-  and says why: the pipeline routes the finding on that string.
+- `cmd_advance`'s review branch normalizes each finding's `file` before matching
+  (`_normalize_finding_path`). `--relative` fixes what the driver emits; this covers
+  what an LLM actually writes, which is a different problem. It handles `./x`, the
+  `a/`/`b/` unified-diff header markers, an absolutized path, and the repository-root
+  spelling — every one of which routed to the wrong role, and therefore stranded the
+  run at `failed`. Each transform is guarded by an existence probe, so a project with
+  a real `a/` directory, or `<repo>/sub` containing its own `sub/` (the
+  `backend/backend/` layout), is not mangled the other way.
+- `dp-reviewer.md` now says `file` is the `+++ b/<path>` line **with `b/` dropped**.
+  The first draft of this said "copy it from the diff header" — which, read literally,
+  produces exactly the `a/`/`b/` spellings the router could not match.
 
 **Behavior change:** with no manifest present, the fallback diff is now scoped to
 `work_root`'s subtree instead of the whole repository. The pipeline never edits outside
@@ -74,9 +80,30 @@ so no delta ever sees them. `SKILL.md` claimed the opposite; that text is correc
   warns about that instead — advisory, never blocking. Without it, that condition
   surfaced for the first time at `done`, after the whole run had been paid for.
 
+- A pre-existing **untracked** file is swallowed identically when the pipeline edits it
+  (and silently becomes tracked), but gating on untracked files would refuse almost
+  every real project — a `--plan <path>` plan.md, scratch files and build output all
+  live there. So they are recorded rather than gated, and surface at `done` in
+  `preexisting_dirty`. The run's own plan.md is excluded: it is an input, not
+  work-in-progress.
+- The gate **fails closed**. `_tracked_dirty_status` reports whether `git status`
+  actually succeeded; an errored status returns no paths, which is indistinguishable
+  from a clean tree. `init` refuses and `finalize-worktree` returns the new
+  `reason: "status_failed"` rather than proceeding on an unread repository.
+- `bootstrap-config` adds the `.dev-pipeline/` line to `.gitignore`, and SKILL Step 0
+  runs it moments before `init` — so on a project whose `.gitignore` lacked it, `init`
+  refused because of a change it had just made itself, after the entire planning
+  conversation. That exact three-line block is now forgiven; a `.gitignore` the user
+  also edited still trips the gate.
+
 **Upgrading:** a project that habitually ran with uncommitted changes now needs a clean
 tree, or `--allow-dirty` (surfaced as `/dev-pipeline … --allow-dirty`). The SKILL is
-instructed never to add that flag on the user's behalf.
+instructed never to add that flag on the user's behalf. **This also affects re-running
+after a `failed` run:** a failed run makes no commit and deliberately leaves its partial
+edits in the working tree, so the next `init` will refuse and list them. `states/failed.md`
+now says so at the point of failure and offers commit / discard / stash — `--allow-dirty`
+there means "fold the failed run's leftovers into the next run's commit", which is rarely
+what you want.
 
 ## [7.11.0] - 2026-08-03
 

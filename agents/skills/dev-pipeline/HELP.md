@@ -45,7 +45,8 @@ Prerequisites:
   - .dev-pipeline/dev-pipeline.config.json — created automatically on first run.
     Config (runners + instructions + gate keys) is set by --update-config, which
     --plan/--request auto-run when the config is incomplete.
-  - Start with a clean working tree (no unrelated uncommitted changes)
+  - Start with a clean working tree — enforced: init refuses uncommitted changes
+    to tracked files, and only --allow-dirty overrides it
 
 Installation:
   bash /path/to/dev-pipeline/install.sh /path/to/project

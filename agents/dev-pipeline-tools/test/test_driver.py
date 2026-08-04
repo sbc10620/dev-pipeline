@@ -5462,6 +5462,87 @@ class TestReviewFindingPathNamespace(GitBookkeepingTestCase):
         self.assertEqual(r.json["next_state"], "test_implementation")
         self.assertEqual(r.json["directive"], "run_test_implementor")
 
+    def test_the_path_the_diff_actually_wrote_routes_correctly(self):
+        """Pins the WHOLE chain, not its two ends.
+
+        Every other test here hard-codes the finding's `file`, so all of them
+        would keep passing if `prepare-review-diff` started emitting a spelling
+        the router cannot match — which is exactly the defect this class exists
+        for. Here the finding's path is READ OUT of the generated diff, the way
+        the reviewer gets it (it has no Bash and sees only that file), so the
+        producer and the consumer are pinned to each other rather than to a
+        literal written by hand.
+        """
+        p = self.started_git()
+        (p.project / "tests").mkdir(parents=True, exist_ok=True)
+        (p.project / "tests" / "test_gen.py").write_text("def test_x():\n    pass\n",
+                                                         encoding="utf-8")
+        (p.run_dir / "changed-manifest.txt").write_text("tests/test_gen.py\n",
+                                                        encoding="utf-8")
+        out = p.run_dir / "changes.diff"
+        r = run_driver("prepare-review-diff", "--run", str(p.run_dir), "--out", str(out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Exactly what dp-reviewer.md tells the reviewer to quote: the `+++ b/…`
+        # line with the `b/` dropped.
+        emitted = re.findall(r"^\+\+\+ b/(.+)$", out.read_text(encoding="utf-8"),
+                             flags=re.M)
+        self.assertEqual(emitted, ["tests/test_gen.py"], "diff namespace changed")
+
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention",
+                              findings=[finding(severity="critical", file=emitted[0])])
+        self.assertEqual(p.advance().json["next_state"], "test_implementation")
+
+    def test_reviewer_path_spellings_all_route_to_the_test_author(self):
+        # An LLM writes this field, so the router must survive the spellings one
+        # realistically produces. Each of these routed to `implementation` before
+        # 8.0.0's normalization — and an implementor cannot edit a test file, so
+        # every one of them stranded the run at `failed`.
+        for spelling in ("tests/test_foo.py",                 # canonical
+                         f"{self.SUBDIR}/tests/test_foo.py",  # repository-root
+                         "./tests/test_foo.py",               # dot-slash
+                         "a/tests/test_foo.py",               # diff header (old)
+                         "b/tests/test_foo.py"):              # diff header (new)
+            with self.subTest(spelling=spelling):
+                p = self.started_git()
+                self._to_review(p)
+                p.write_review_result(
+                    verdict="needs-attention",
+                    findings=[finding(severity="critical", file=spelling)])
+                r = p.advance()
+                self.assertEqual(r.json["next_state"], "test_implementation",
+                                 f"{spelling!r} misrouted to {r.json['next_state']}")
+
+    def test_absolute_reviewer_path_routes_to_the_test_author(self):
+        p = self.started_git()
+        self._to_review(p)
+        p.write_review_result(
+            verdict="needs-attention",
+            findings=[finding(severity="critical",
+                              file=str(p.work_root / "tests" / "test_foo.py"))])
+        self.assertEqual(p.advance().json["next_state"], "test_implementation")
+
+    def test_a_real_nested_dir_matching_the_prefix_is_not_over_stripped(self):
+        # `<repo>/sub` containing its own `sub/` is the `backend/backend/` layout.
+        # `sub/src/foo.py` is then a genuine WORK_ROOT-relative production path;
+        # blindly stripping the prefix turns it into `src/foo.py`… which is still
+        # production, so use a test-shaped one: `sub/tests/x.py` stripped to
+        # `tests/x.py` would route to the test author, whose boundary is
+        # `tests/**` and who therefore could not edit `sub/tests/x.py` either.
+        p = self.started_git()
+        nested = p.project / self.SUBDIR / "tests"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "test_foo.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+        self._to_review(p)
+        p.write_review_result(
+            verdict="needs-attention",
+            findings=[finding(severity="critical",
+                              file=f"{self.SUBDIR}/tests/test_foo.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation",
+                         "a real nested directory was mistaken for the repo prefix")
+
     def test_production_finding_is_not_dragged_into_the_test_namespace(self):
         # Guard against over-stripping: production findings must still reach the
         # implementor in this layout, in both spellings.
@@ -5544,6 +5625,88 @@ class TestInitCleanTreeGate(GitBookkeepingTestCase):
         p.init()
         self.assertTrue((p.run_dir / "state.json").exists())
 
+    def test_gate_also_applies_at_the_repository_root(self):
+        # git_pipeline defaults to the subdirectory layout; the commonest
+        # deployment shape is project_root == repo root, where _git_prefix is ""
+        # and the work_root conversion must be a no-op rather than a silent
+        # mangling.
+        p = self.git_pipeline(subdir=None)
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.project / "src" / "user.py").write_text("USER EDIT\n", encoding="utf-8")
+
+        proc = p.init(expect_success=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("src/user.py", proc.stderr)
+
+        p.init(allow_dirty=True)
+        recorded = (p.run_dir / "dirty-at-start.txt").read_text(encoding="utf-8").split()
+        self.assertIn("src/user.py", recorded)
+
+    def test_a_preexisting_untracked_file_is_recorded_not_gated(self):
+        # An untracked file is swallowed by `git add -A -- <path>` exactly like a
+        # tracked one when the pipeline edits it (and silently becomes tracked),
+        # but gating on untracked files would refuse almost every real project.
+        # So it is recorded and reported at `done` instead of blocking here.
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "draft.py").write_text("USER DRAFT NOT IN GIT\n",
+                                                    encoding="utf-8")
+        p.init()   # not gated
+        recorded = (p.run_dir / "dirty-at-start.txt").read_text(encoding="utf-8").split()
+        self.assertIn("src/draft.py", recorded)
+        # The run's own plan.md is an INPUT, not work-in-progress — it must not
+        # be reported as something the commit swallowed.
+        self.assertNotIn("plan.md", recorded)
+
+    def test_a_failed_git_status_refuses_rather_than_starting(self):
+        # An errored `git status` returns no paths, which is indistinguishable
+        # from a clean tree — the gate must fail CLOSED, or it silently skips on
+        # exactly the repository whose state could not be read.
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.repo_root / ".git" / "index").write_bytes(b"CORRUPT")
+
+        proc = p.init(expect_success=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("git status", proc.stderr)
+        self.assertFalse((p.project / ".dev-pipeline" / "runs").exists())
+
+    def test_the_drivers_own_gitignore_write_does_not_trip_the_gate(self):
+        # bootstrap-config adds the `.dev-pipeline/` entry, and SKILL Step 0 runs
+        # it moments before init. Refusing on that would be the driver blaming
+        # the user for its own write — after the whole planning conversation.
+        p = self.git_pipeline()
+        (p.project / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        r = run_driver("bootstrap-config", "--project", str(p.project))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(".dev-pipeline/",
+                      (p.project / ".gitignore").read_text(encoding="utf-8"))
+
+        p.init()   # must not be refused
+        self.assertTrue((p.run_dir / "state.json").exists())
+
+    def test_a_user_edit_to_gitignore_still_trips_the_gate(self):
+        # The forgiveness above is narrow on purpose: a .gitignore the user also
+        # edited can still have that edit swallowed by the commit.
+        p = self.git_pipeline()
+        (p.project / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.project / ".gitignore").write_text("*.log\n.dev-pipeline/\n*.tmp\n",
+                                              encoding="utf-8")
+
+        proc = p.init(expect_success=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(".gitignore", proc.stderr)
+
     def test_worktree_run_warns_instead_of_blocking(self):
         # A --worktree checkout is created from HEAD, so the user's uncommitted
         # edits are never in work_root and cannot be swallowed by the commit —
@@ -5582,6 +5745,63 @@ class TestCommitManifest(GitBookkeepingTestCase):
 
     def _committed(self, p):
         return sorted(self.g(p, "show", "--name-only", "--format=", "HEAD").stdout.split())
+
+    def test_reports_preexisting_dirty_for_a_swallowed_user_edit(self):
+        # The whole point of --allow-dirty's bookkeeping: the user's uncommitted
+        # edit to a file the pipeline also touched goes into THIS commit, and
+        # nothing else in the pipeline can see it (snapshot-baseline folded it
+        # into the baseline, so no delta ever contains it).
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        (p.project / "src" / "other.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\nUSER EDIT\n", encoding="utf-8")
+
+        p.init(allow_dirty=True)
+        p.advance()
+        # the pipeline edits the same file the user was editing, plus another
+        (p.project / "src" / "user.py").write_text("COMMITTED\nUSER EDIT\nPIPELINE\n",
+                                                   encoding="utf-8")
+        (p.project / "src" / "other.py").write_text("COMMITTED\nPIPELINE\n", encoding="utf-8")
+        self._manifest(p, ["src/user.py", "src/other.py"])
+
+        j = self.commit(p)
+        self.assertEqual(j["preexisting_dirty"], ["src/user.py"])
+        # The user's line really is in the commit — this is a report of a real
+        # consequence, not a precaution.
+        # `HEAD:<path>` resolves from the REPOSITORY root; the `:./` form is what
+        # makes it work from a subdirectory work_root (same reason as
+        # GitBookkeepingTestCase.staged_content).
+        self.assertIn("USER EDIT", self.g(p, "show", "HEAD:./src/user.py").stdout)
+
+    def test_preexisting_dirty_is_empty_without_allow_dirty(self):
+        p = self.started_git(files={"src/keep.py": "COMMITTED\n"})
+        (p.project / "src" / "keep.py").write_text("PIPELINE\n", encoding="utf-8")
+        self._manifest(p, ["src/keep.py"])
+        self.assertEqual(self.commit(p)["preexisting_dirty"], [])
+
+    def test_preexisting_dirty_excludes_a_path_that_failed_to_stage(self):
+        # Reported from `staged`, not from the manifest: a path that never made
+        # it into the commit must not be announced as "your edit went in".
+        p = self.git_pipeline()
+        (p.project / "src").mkdir(parents=True, exist_ok=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.repo_root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(p.repo_root), "commit", "-q", "-m", "fixture"], check=True)
+        (p.project / "src" / "user.py").write_text("COMMITTED\nUSER EDIT\n", encoding="utf-8")
+
+        p.init(allow_dirty=True)
+        p.advance()
+        # The pipeline reverts its own creation, so this manifest path no longer
+        # matches any pathspec and `git add -A -- <p>` fails for it.
+        (p.project / "src" / "gone.py").write_text("x\n", encoding="utf-8")
+        (p.project / "src" / "gone.py").unlink()
+        self._manifest(p, ["src/gone.py"])
+
+        j = self.commit(p)
+        self.assertEqual(j["preexisting_dirty"], [])
 
     def test_commits_only_manifest_paths(self):
         p = self.started_git()

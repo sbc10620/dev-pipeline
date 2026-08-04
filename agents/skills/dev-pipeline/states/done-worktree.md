@@ -21,6 +21,7 @@
   - `rebase_failed` → the rebase failed for a reason that is **not** a conflict (`conflicting_files` is empty). Relay `message` verbatim; this is not something to retry blindly.
   - `ff_failed` → the fast-forward was refused. `message` says which of the two causes applies: `project_root`'s branch moved again (a race — re-running this step is the correct recovery), or an untracked file in `project_root` collides with a path the rebased commits add (re-running alone will loop — the user must move/remove/commit it first).
   - `work_root_wrong_head` / `work_root_dirty` → a precondition failure in the worktree, **not** a rebase conflict. Show the offending paths and ask the user to commit or discard them in `work_root` (or investigate why HEAD moved) before re-running.
+  - `status_failed` → `git status` itself failed, so cleanliness could not be established and nothing was touched. This is a broken repository (a corrupt `.git/index` is the usual cause), **not** a dirty tree — do not tell the user to commit or discard anything. Relay `message` verbatim and ask them to repair the repository, then re-run this step.
 
   The worktree and branch are preserved on every failure above — nothing is lost, nothing is retried automatically. Go back to `states/done.md` [Step 3] with the failure reported.
 
