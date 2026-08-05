@@ -44,7 +44,7 @@ Give it a goal — a **conversational planner** writes a single `plan.md` (a tes
 - Test failure → retry implementation (up to `max_test_iteration` times)
 - Review failure → retry implementation, or — if the blocking finding is about a test file — re-author tests (up to `max_review_iteration` times)
 - A role boundary keeps the test author and implementor in lane: the implementor never edits test files, the test author never writes production code (enforced by `driver check-boundary`)
-- Exhausted iterations or environment error → `failed` state with user report
+- Exhausted iterations, or an environment error whose retry budget (`max_environment_iteration`, default 1 re-run of the same stage) is spent → `failed` state with user report
 - State transitions are always decided by the driver script, never by the LLM
 
 ---
@@ -73,6 +73,7 @@ Config lives in `.dev-pipeline/dev-pipeline.config.json`. Normally you set it th
     "max_test_iteration": 5,
     "max_review_iteration": 3,
     "max_test_implementation_iteration": 3,
+    "max_environment_iteration": 1,
     "tdd_mode": true,
     "run_self_evolution": false,
     "review_block_severity": ["critical", "high"]
@@ -128,6 +129,7 @@ For a bash runner the driver runs and validates; for a subagent/main-session run
 | `driver.max_test_iteration` | Yes | Max implementation retries after test failure |
 | `driver.max_review_iteration` | Yes | Max implementation retries after review failure |
 | `driver.max_test_implementation_iteration` | No | Max test re-authoring when RED is not confirmed (default: 3) |
+| `driver.max_environment_iteration` | No | Max same-stage re-runs after an `environment` test/red_test failure, before halting (default: 1; `0` restores halt-on-first) |
 | `driver.tdd_mode` | No | Author tests first (RED→GREEN). Default `true`. Set via `--update-config` |
 | `driver.run_self_evolution` | Yes | Update installed agent .md files after done (default: false) |
 | `driver.review_block_severity` | No | Severities that block review pass (default: `["critical","high"]`). Null = use verdict gate |

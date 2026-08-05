@@ -477,6 +477,28 @@ class TestTestFailures(PipelineTestCase):
         self.assertTrue(r.json["iter_dir"].endswith("/1"), r.json["iter_dir"])
         self.assertNotEqual(r.json["iter_dir"], landed["iter_dir"])
 
+    def test_repeated_environment_retries_leave_distinguishable_attempts_entries(self):
+        # 8.1.0 adversarial-review finding: the attempts.md label omitted
+        # environment_iter, so at max_environment_iteration >= 2 two consecutive
+        # environment retries of the SAME stage shared state AND every other
+        # counter in the label, leaving a reader unable to tell the entries
+        # apart (and occasionally sharing a now_iso() second too).
+        p = self.started(max_environment_iteration=2)
+        self.to_test_state(p)
+        p.write_test_result(status="fail", failure_type="environment",
+                            failure_details="first flake")
+        p.advance()
+        p.write_test_result(status="fail", failure_type="environment",
+                            failure_details="second flake")
+        p.advance()
+        body = (p.run_dir / "attempts.md").read_text(encoding="utf-8")
+        self.assertIn("environment_iter=1", body)
+        self.assertIn("environment_iter=2", body)
+        # the two headers must differ even ignoring the timestamp
+        headers = [ln for ln in body.splitlines() if ln.startswith("### Attempt")]
+        stripped = [h.rsplit(" (", 1)[0] for h in headers]
+        self.assertEqual(len(stripped), len(set(stripped)), stripped)
+
     def test_code_failures_exhaust_to_failed(self):
         p = self.started(max_test_iteration=1)
         self.to_test_state(p)
@@ -1457,6 +1479,68 @@ class TestResume(PipelineTestCase):
         self.assertEqual(after["state"], before["state"])
         self.assertEqual(after["iterations"], before["iterations"])
         self.assertEqual(len(after["history"]), len(before["history"]))
+
+    def test_resume_self_transition_crash_before_persist_is_not_replayed_as_done(self):
+        # 8.1.0 adversarial-review finding. environment_retry is the one
+        # transition where previous_state == next_state (a stage re-running
+        # itself), and that broke cmd_resume's crash-window detection: it
+        # disambiguates "did the transition persist" from "did it crash between
+        # writing last-advance.json and save_state" purely by comparing
+        # state.json's `state` field to the echo — but for a self-transition
+        # that field holds the SAME value in both cases, so a crash mid-flight
+        # used to be misread as a completed transition. The orchestrator would
+        # then be handed a "replay" pointing at the just-created (but
+        # unpersisted) iteration dir, produce a fresh result there, call
+        # `advance` again — and `advance` would read iterations.environment
+        # as still 0 from the stale state.json, recompute the OLD iteration
+        # dir, and silently re-read the original stale failure instead of the
+        # orchestrator's fresh result, discarding real work.
+        p = self.started()
+        self.to_test_state(p)
+        p.write_test_result(status="fail", failure_type="environment")
+        state_before_retry = (p.run_dir / "state.json").read_text(encoding="utf-8")
+        adv = p.advance()  # test -> test (environment_retry), persisted normally
+        self.assertEqual(adv.json["next_state"], "test")
+        self.assertEqual(adv.json["iterations"]["environment"], 1)
+
+        # Simulate a crash strictly between last-advance.json (already the new
+        # echo) and save_state (state.json rolled back to its pre-retry content).
+        (p.run_dir / "state.json").write_text(state_before_retry, encoding="utf-8")
+
+        res = self._resume(p)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Must take the crash-window branch — re-run advance — NOT hand back a
+        # "replay" as if the retry had already been dispatched and landed.
+        self.assertEqual(res.json["next_state"], "test")
+        self.assertEqual(res.json["directive"], "advance")
+        self.assertIsNotNone(res.json.get("resume_note"))
+
+        # Re-running advance (as directed) must reach the same, correctly
+        # persisted outcome the original call reached — idempotent recovery,
+        # not a second silent retry layered on the unpersisted first one.
+        adv2 = p.advance()
+        self.assertEqual(adv2.json["next_state"], "test")
+        self.assertEqual(adv2.json["iter_dir"], adv.json["iter_dir"])
+        self.assertEqual(adv2.json["iterations"]["environment"], 1)
+        state_after = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after["iterations"]["environment"], 1)
+
+    def test_resume_self_transition_after_real_persist_is_replayed_normally(self):
+        # The other half of the same fix: a self-transition that DID fully
+        # persist (no crash) must still take the normal-replay path, not be
+        # misdiagnosed as a crash by the new check.
+        p = self.started()
+        self.to_test_state(p)
+        p.write_test_result(status="fail", failure_type="environment")
+        adv = p.advance()  # test -> test (environment_retry)
+        self.assertEqual(adv.json["next_state"], "test")
+
+        res = self._resume(p)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.json["next_state"], "test")
+        self.assertEqual(res.json["directive"], "run_tester")
+        self.assertEqual(res.json["iter_dir"], adv.json["iter_dir"])
+        self.assertIsNone(res.json.get("resume_note"))
 
     def test_resume_at_init(self):
         # Parked at init (no stage run yet) → tell the SKILL to just advance.

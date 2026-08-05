@@ -20,7 +20,7 @@ The advance that landed here echoed `directive: run_tester`, `iter_dir`, and `td
   The driver interprets `red-test-result.json`:
   - **tests failed (RED confirmed)** → `next_state: implementation`.
   - **tests passed (RED not confirmed)** → `next_state: test_implementation` (re-author stronger tests), or `failed` if the budget is exhausted.
-  - **environment failure** → `failed` (`halt_reason: environment`).
+  - **environment failure** → `next_state: red_test` (re-runs the SAME verification, budget permitting — see `driver.max_environment_iteration`), or `failed` (`halt_reason: environment`) once that budget is spent.
 
   On a RED-not-confirmed retry (`next_state: test_implementation`) the driver **records the vacuous-tests note to `attempts.md` automatically** — you do not log it yourself.
 

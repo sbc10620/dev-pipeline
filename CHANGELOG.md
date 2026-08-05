@@ -124,6 +124,64 @@ It now declares those plus `pending_review_findings` and the `environment`
 counters, and a new test asserts every field a real run writes is declared, so it
 cannot silently rot again. It remains documentation, not a runtime gate.
 
+### Fixed — adversarial review of the 8.1.0 fixes
+
+An opus subagent adversarially reviewed the diff above. Its most-severe finding
+was reproduced before being fixed and its regression test confirmed to fail
+without the fix, matching this project's standard practice; the other three were
+confirmed by direct code inspection. 424 → 427 tests.
+
+- **`driver resume` could silently discard a freshly produced result after a
+  crash mid-`environment_retry`.** `environment_retry` is the one transition
+  where `previous_state == next_state` — a stage re-running itself — and
+  `cmd_resume`'s crash-window detection disambiguates "did the last transition
+  persist" from "did it crash between `last-advance.json` and `save_state`"
+  purely by comparing `state.json`'s `state` field to the echo. For a
+  self-transition that field holds the identical value either way, so a crash in
+  that narrow window was misread as a completed transition: resume handed back a
+  stale "replay" pointing at an iteration directory whose `iterations.environment`
+  bump was never persisted, the orchestrator produced a fresh (passing) result
+  there per that replay, and the next `advance` — reading the still-unpersisted
+  counter from disk — recomputed the OLD iteration directory and silently re-read
+  the original stale failure instead, discarding the fresh result and re-issuing
+  the same retry. Reproduced end-to-end by rolling `state.json` back to simulate
+  the crash window. Fixed by adding a second disambiguator for the self-transition
+  case only: `environment_retry` always increments `iterations.environment`
+  before calling `transition`, so comparing the echo's `iterations` against what
+  is actually on disk tells "persisted" from "crashed" apart even when `state`
+  itself did not change. Every non-self transition is unaffected (verified: the
+  fix's own regression test for the no-crash case, plus the full pre-existing
+  `TestResume` suite, all still pass unchanged).
+- **Five prose files described the pre-8.1.0 halt-on-first behavior.**
+  `states/red_test.md` and `states/test.md` enumerated `environment` failure as
+  going straight to `failed`, omitting the retry now possible.
+  `states/update_config.md`'s cheap-tester-model advice cited "a `failure_type:
+  "environment"` halts the run with no retry" as the reason a misclassifying
+  small model needs to be caught quickly — still true in spirit, reworded for
+  the actual (still-fast, now-budgeted) mechanism. `states/implementation.md`'s
+  echo description didn't mention the new `review_findings_to_implementor` entry
+  path's `note` + `findings`. `README.md` was missing `max_environment_iteration`
+  from its config sample and field table.
+- **`attempts.md` entries from repeated environment retries were
+  indistinguishable.** The attempt-log label included every other counter
+  (`test_implementation_iter`/`test_iter`/`review_iter`) but not
+  `environment_iter`, so two consecutive environment retries of the same stage —
+  reachable whenever `max_environment_iteration >= 2` — produced two headers
+  differing only in body text (and, at `now_iso()`'s 1-second resolution,
+  sometimes not even in timestamp). Reproduced with `max_environment_iteration:
+  2`; fixed by adding `environment_iter` to the label.
+- **`dp-implementor.md` Rule 14 described a case the driver cannot produce.**
+  It said the implementor "may be handed both" test- and production-owned
+  findings and must act only on its own — but the implementor's two arrival
+  paths (`review → implementation` directly, and the sequential-routing handoff
+  out of `test_implementation`) both filter to `owner: "implementation"` findings
+  only; a `test_implementation`-owned finding can never reach it. Confirmed by
+  code inspection of both paths plus a live run's `stage-input.json`. The rule
+  and its checklist item are shrunk instead of teaching the driver to send the
+  full mixed list, matching this project's own stated discipline around prompt
+  byte cost (7.11.0) — sending tokens for a case with no possible action would
+  cut against it.
+
 ## [8.0.0] - 2026-08-04
 
 Two defects that the 389-test deterministic suite passed straight over, plus the

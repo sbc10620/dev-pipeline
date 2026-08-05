@@ -19,7 +19,7 @@ The advance that landed here echoed `directive: run_tester` and `iter_dir`. The 
   ```
   On a code-failure retry (`next_state == "implementation"`) the driver **records the failure to `attempts.md` automatically** (`failure_details` + `log_excerpt`) — you do not log it yourself, and you do not fix it yourself either; `next_state == "implementation"` means the driver is dispatching the implementor to do that.
 
-- [Step 3] Follow `states/<next_state>.md` (`review` on pass, `implementation` on a code failure, `failed` if exhausted/environment). **A passing test run is not the end** — `review` still has to approve before this run is finished.
+- [Step 3] Follow `states/<next_state>.md` (`review` on pass, `implementation` on a code failure, `test` again on an environment failure while `driver.max_environment_iteration`'s budget remains, `failed` if exhausted). **A passing test run is not the end** — `review` still has to approve before this run is finished.
 
 **Checklist:**
 - [ ] `run-stage --role tester` returned `ok: true` (valid `test-result.json` written), **or** a `mode` handoff was executed and `finalize-stage` returned `ok: true`; else stopped/reported

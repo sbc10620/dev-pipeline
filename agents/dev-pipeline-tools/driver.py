@@ -1384,15 +1384,25 @@ def _append_attempt_entry(attempts_path: pathlib.Path, state_label: str, iters: 
     exception (6.8.0) is the test-author `blocked_on:"implementation"` reroute to
     `implementation`, which bumps no counter; its entry shares the counter tuple of
     the entry appended on the way *into* the repair pass but carries a distinct
-    `state` field, so the two remain distinguishable."""
+    `state` field, so the two remain distinguishable.
+
+    `environment_iter` (8.1.0) is in the label for the same reason: an
+    environment_retry entry shares `state_label` with every other retry of the
+    SAME stage (`red_test`/`test`) at the SAME test/review counter values, since
+    `environment` is its own counter — without it, two consecutive environment
+    retries at `max_environment_iteration >= 2` produce two entries a reader
+    cannot tell apart (same state, same counter tuple, and possibly the same
+    `now_iso()` second)."""
     text = (text or "").strip()
     if not text:
         return
     ti_n = iters.get("test_implementation", 0)
     test_n = iters.get("test", 0)
     review_n = iters.get("review", 0)
+    env_n = iters.get("environment", 0)
     label = (f"### Attempt — state={state_label}, test_implementation_iter={ti_n}, "
-             f"test_iter={test_n}, review_iter={review_n} ({now_iso()})")
+             f"test_iter={test_n}, review_iter={review_n}, environment_iter={env_n} "
+             f"({now_iso()})")
     entry = f"\n{label}\n\n{text}\n"
     # newline="" on BOTH ends: the default universal-newline translation would
     # rewrite every \r and \r\n already in the file to \n on read, silently
@@ -2328,7 +2338,21 @@ def cmd_resume(args) -> None:
         except (json.JSONDecodeError, OSError):
             echo = None
     if echo is not None:
-        if echo.get("next_state") == current:
+        # `environment_retry` (8.1.0) is the one transition where previous_state
+        # == next_state (a stage re-running itself), and it is exactly the case
+        # the two checks below were not written to distinguish: `state.json`'s
+        # `state` field never changes value across it, so BOTH "did it persist"
+        # and "did it crash before persisting" read as `next_state == current`.
+        # `iterations` is a reliable second signal because environment_retry
+        # always increments `iterations.environment` before calling `transition`,
+        # so the echo's `iterations` reflects the post-increment value regardless
+        # of whether `save_state` ran — comparing it against what is actually on
+        # disk tells the two cases apart. Every non-self transition already has
+        # previous_state != next_state, so `self_transition` is False for one and
+        # this check never fires — the pre-8.1.0 behavior for them is unchanged.
+        self_transition = echo.get("previous_state") == echo.get("next_state")
+        if (echo.get("next_state") == current
+                and not (self_transition and echo.get("iterations") != state.get("iterations"))):
             # Normal replay — hand back the exact landing echo (terminal states too:
             # done/failed carry run_self_evolution/halt_reason that finalization
             # needs; never gut the echo). Re-persist stage-input from the PRISTINE
