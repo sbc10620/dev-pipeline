@@ -269,10 +269,11 @@ class Pipeline:
         return proc.json
 
     def _current_iter_dir(self):
-        # Mirrors driver.get_iter_path: n = test_implementation + test + review.
+        # Mirrors driver.get_iter_path: the sum of every retry counter.
         st = self.status()
         it = st["iterations"]
-        n = it.get("test_implementation", 0) + it["test"] + it["review"]
+        n = (it.get("test_implementation", 0) + it["test"] + it["review"]
+             + it.get("environment", 0))
         return self.run_dir / "iterations" / str(n)
 
     def _write_provenance_marker(self, result_path):
@@ -395,7 +396,8 @@ class TestHappyPath(PipelineTestCase):
         r = p.advance()
         self.assertEqual(r.json["next_state"], "review")
         self.assertEqual(r.json["directive"], "run_reviewer")
-        self.assertEqual(r.json["iterations"], {"test": 0, "review": 0, "test_implementation": 0})
+        self.assertEqual(r.json["iterations"],
+                         {"test": 0, "review": 0, "test_implementation": 0, "environment": 0})
         self.assertEqual(
             r.json["iter_dir"], test_iter_dir,
             "review must reuse the same iteration dir as a passing test",
@@ -406,7 +408,8 @@ class TestHappyPath(PipelineTestCase):
         r = p.advance()
         self.assertEqual(r.json["next_state"], "done")
         self.assertEqual(r.json["directive"], "finalize")
-        self.assertEqual(r.json["iterations"], {"test": 0, "review": 0, "test_implementation": 0})
+        self.assertEqual(r.json["iterations"],
+                         {"test": 0, "review": 0, "test_implementation": 0, "environment": 0})
 
 
 class TestTestFailures(PipelineTestCase):
@@ -422,9 +425,24 @@ class TestTestFailures(PipelineTestCase):
         self.assertEqual(r.json["iterations"]["test"], 1)
         self.assertIsNone(r.json["halt_reason"])
 
-    def test_environment_failure_halts_immediately(self):
+    def test_environment_failure_reruns_then_halts(self):
+        # 8.1.0: an environment verdict re-runs the SAME stage while its own
+        # budget lasts (default 1), then halts as before. Before this, a single
+        # transient failure discarded a run that had already paid for authoring,
+        # RED and implementation.
         p = self.started()
         self.to_test_state(p)
+
+        p.write_test_result(status="fail", failure_type="environment",
+                            failure_details="no toolchain")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test")
+        self.assertEqual(r.json["directive"], "run_tester")
+        self.assertIsNone(r.json["halt_reason"])
+        self.assertEqual(r.json["iterations"]["environment"], 1)
+        # Charged to its own counter only — no role was asked to repair anything,
+        # so the test budget must be untouched and available for real defects.
+        self.assertEqual(r.json["iterations"]["test"], 0)
 
         p.write_test_result(status="fail", failure_type="environment",
                             failure_details="no toolchain")
@@ -432,8 +450,32 @@ class TestTestFailures(PipelineTestCase):
         self.assertEqual(r.json["next_state"], "failed")
         self.assertEqual(r.json["halt_reason"], "environment")
         self.assertEqual(r.json["directive"], "halt_and_ask")
-        # No retry: the test counter must not have been incremented.
         self.assertEqual(r.json["iterations"]["test"], 0)
+
+    def test_environment_budget_zero_halts_immediately(self):
+        # The pre-8.1.0 behavior stays reachable, and is what a run created by an
+        # older driver (no `environment` entry in state["max"]) falls back to.
+        p = self.started(max_environment_iteration=0)
+        self.to_test_state(p)
+        p.write_test_result(status="fail", failure_type="environment")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "failed")
+        self.assertEqual(r.json["halt_reason"], "environment")
+        self.assertEqual(r.json["iterations"]["environment"], 0)
+
+    def test_environment_retry_gets_a_fresh_iteration_dir(self):
+        # The retry re-runs the same state, so without the environment counter in
+        # get_iter_path's sum it would land in the dir the failed attempt already
+        # wrote and destroy its prompts + runner log (the collision
+        # artifact_prefix exists to prevent, via a different route).
+        p = self.started()
+        landed = self.to_test_state(p)
+        self.assertTrue(landed["iter_dir"].endswith("/0"), landed["iter_dir"])
+        p.write_test_result(status="fail", failure_type="environment")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test")
+        self.assertTrue(r.json["iter_dir"].endswith("/1"), r.json["iter_dir"])
+        self.assertNotEqual(r.json["iter_dir"], landed["iter_dir"])
 
     def test_code_failures_exhaust_to_failed(self):
         p = self.started(max_test_iteration=1)
@@ -475,6 +517,27 @@ class TestReviewFailures(PipelineTestCase):
         self.assertEqual(r.json["next_state"], "implementation")
         self.assertEqual(r.json["directive"], "run_implementor")
         self.assertEqual(r.json["iterations"]["review"], 1)
+
+    def test_notdd_review_findings_carry_no_owner_and_park_nothing(self):
+        # 8.1.0's owner tagging and pending-findings parking are TDD-only. A
+        # legacy run has no test author to be walled off from, `test_paths` is not
+        # even a required config key there, and `test_implementation` is not a
+        # reachable state — so an `owner` field would imply a role separation that
+        # does not exist, and anything parked could never be consumed.
+        p = self.started()          # tdd_mode off
+        self._to_review_state(p)
+        p.write_review_result(verdict="needs-attention", findings=[
+            finding(severity="critical", file="tests/test_foo.py"),
+            finding(severity="high", file="src/a.py"),
+        ])
+        r = p.advance()
+        # Routing is unchanged: always the implementor, even for a test-file path.
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertEqual(r.json["directive"], "run_implementor")
+        self.assertTrue(all("owner" not in f for f in r.json["findings"]),
+                        r.json["findings"])
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st.get("pending_review_findings", []), [])
 
     def test_review_failures_exhaust_to_failed(self):
         p = self.started(max_review_iteration=1)
@@ -542,7 +605,7 @@ class TestTerminalAndGuards(PipelineTestCase):
         self.assertIn("terminal state", r.json["message"])
 
     def test_advance_from_failed_is_noop(self):
-        p = self.started()
+        p = self.started(max_environment_iteration=0)
         self.to_test_state(p)
         p.write_test_result(status="fail", failure_type="environment")
         p.advance()  # -> failed
@@ -674,7 +737,8 @@ class TestInit(PipelineTestCase):
 
         state = json.loads((run_dir / "state.json").read_text())
         self.assertEqual(state["state"], "init")
-        self.assertEqual(state["iterations"], {"test": 0, "review": 0, "test_implementation": 0})
+        self.assertEqual(state["iterations"],
+                         {"test": 0, "review": 0, "test_implementation": 0, "environment": 0})
         self.assertIn("dev_pipeline_version", state)
         # max is populated from config.
         self.assertEqual(state["max"]["test"], 5)
@@ -1995,14 +2059,40 @@ class TestTDD(PipelineTestCase):
         self.assertEqual(r.json["halt_reason"], "iteration-exhausted")
         self.assertEqual(r.json["iterations"]["test_implementation"], 2)
 
-    def test_red_test_environment_halts(self):
+    def test_red_test_environment_reruns_then_halts(self):
         p = self.started_tdd()
         self._to_red_test(p)
+        p.write_red_test_result(status="fail", failure_type="environment")
+        r = p.advance()
+        # 8.1.0: re-runs the RED verification itself rather than halting outright.
+        self.assertEqual(r.json["next_state"], "red_test")
+        self.assertEqual(r.json["directive"], "run_tester")
+        self.assertEqual(r.json["result_filename"], "red-test-result.json")
+        # the RED classification guidance must survive the re-entry, or the retry
+        # would file the expected missing-symbol failure as `environment` again
+        self.assertIn("RED phase", r.json["red_phase_context"])
+        self.assertEqual(r.json["iterations"]["environment"], 1)
+        # still the red phase, and no authoring budget was spent
+        self.assertEqual(r.json["iterations"]["test_implementation"], 0)
+
         p.write_red_test_result(status="fail", failure_type="environment")
         r = p.advance()
         self.assertEqual(r.json["next_state"], "failed")
         self.assertEqual(r.json["halt_reason"], "environment")
         self.assertEqual(r.json["directive"], "halt_and_ask")
+
+    def test_red_test_environment_retry_still_confirms_red(self):
+        # The re-run is a real RED verification, not a dead end: a `fail` on the
+        # second attempt must confirm RED and move to implementation exactly as a
+        # first-attempt failure would.
+        p = self.started_tdd()
+        self._to_red_test(p)
+        p.write_red_test_result(status="fail", failure_type="environment")
+        p.advance()
+        p.write_red_test_result(status="fail", failure_type="code")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertEqual(r.json["directive"], "run_implementor")
 
     def test_iteration_dir_includes_test_implementation_counter(self):
         p = self.started_tdd()
@@ -2084,6 +2174,136 @@ class TestTDD(PipelineTestCase):
         r = p.advance()
         self.assertEqual(r.json["next_state"], "test")
         self.assertEqual(r.json["directive"], "run_tester")
+
+    def _mixed_findings(self):
+        return [finding(severity="critical", file="tests/test_foo.py", title="vacuous test"),
+                finding(severity="high", file="src/a.py", title="null deref"),
+                finding(severity="high", file="src/b.py", title="unchecked index")]
+
+    def test_state_schema_declares_every_field_a_real_run_writes(self):
+        """state.schema.json is documentation, not enforcement — nothing loads it.
+
+        That is exactly why it drifted: by 8.0.0 it was missing `worktree_path`
+        and `provenance_enforced`, fields real runs had been writing for
+        releases. A schema nobody reads and nobody checks is worse than none,
+        because it is quoted as if it were true. This is the cheap check that
+        keeps it honest, without making it a runtime gate.
+        """
+        schema = json.loads((TOOLS_DIR / "schemas" / "state.schema.json")
+                            .read_text(encoding="utf-8"))
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention", findings=self._mixed_findings())
+        p.advance()  # parks pending_review_findings, so that field is exercised too
+        state = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(sorted(set(state) - set(schema["properties"])), [],
+                         "state.json writes fields state.schema.json does not declare")
+        for sub in ("iterations", "max"):
+            declared = set(schema["properties"][sub]["properties"])
+            self.assertEqual(sorted(set(state[sub]) - declared), [],
+                             f"state.json's {sub} has undeclared counters")
+
+    def test_mixed_findings_tag_owner_per_finding(self):
+        # 8.1.0: routing still picks ONE target, but each finding now says which
+        # role owns it, so the role it lands on can tell what is and is not its
+        # job. Before this the test author was handed production findings it is
+        # structurally forbidden from fixing, with no guidance saying so.
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention", findings=self._mixed_findings())
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test_implementation")
+        owners = {f["file"]: f["owner"] for f in r.json["findings"]}
+        self.assertEqual(owners, {"tests/test_foo.py": "test_implementation",
+                                  "src/a.py": "implementation",
+                                  "src/b.py": "implementation"})
+
+    def test_mixed_findings_reach_implementor_in_the_same_review_round(self):
+        # The sequential-routing fix. One review round must dispatch BOTH roles:
+        # test author first, then the implementor with the production findings
+        # this reviewer already wrote. Previously the run went back to `test` and
+        # spent a SECOND review iteration (and a second tester run) waiting for
+        # the next reviewer to rediscover them — which it may word differently or
+        # miss entirely.
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention", findings=self._mixed_findings())
+        self.assertEqual(p.advance().json["next_state"], "test_implementation")
+
+        p.write_test_implementor_result(status="implemented")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertEqual(r.json["directive"], "run_implementor")
+        self.assertEqual([f["file"] for f in r.json["findings"]], ["src/a.py", "src/b.py"])
+        # the full finding survives, not just a title in attempts.md
+        self.assertTrue(all("body" in f for f in r.json["findings"]))
+        # one review iteration, not two, and no authoring budget consumed
+        self.assertEqual(r.json["iterations"]["review"], 1)
+        self.assertEqual(r.json["iterations"]["test_implementation"], 0)
+
+    def test_pending_findings_cleared_after_being_consumed(self):
+        # The one real hazard in this design: a pending list that survived its
+        # handoff would re-route to the implementor every time the run passed
+        # back through test_implementation, forever. Clearing on consumption is
+        # what bounds it.
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention", findings=self._mixed_findings())
+        p.advance()
+        p.write_test_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "implementation")
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st.get("pending_review_findings"), [])
+
+        # …and the implementor bouncing straight back must NOT be re-routed.
+        p.write_implementor_result(status="blocked", blocked_on="tests",
+                                   concern="the new tests contradict the contract")
+        self.assertEqual(p.advance().json["next_state"], "test_implementation")
+        p.write_test_implementor_result(status="implemented")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test")
+        self.assertEqual(r.json["directive"], "run_tester")
+
+    def test_pending_findings_ride_along_with_blocked_on_implementation(self):
+        # Both routes to `implementation` fire at once: the test author says the
+        # production code is the gap AND this round had production findings. The
+        # note must carry both, not whichever branch is tested first.
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention", findings=self._mixed_findings())
+        p.advance()
+        p.write_test_implementor_result(status="blocked", blocked_on="implementation",
+                                        concern="tests verified correct; production is the gap")
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertIn("production is the gap", r.json["note"])
+        self.assertIn("only you can fix", r.json["note"])
+        self.assertEqual([f["file"] for f in r.json["findings"]], ["src/a.py", "src/b.py"])
+
+    def test_pure_test_findings_leave_no_pending_and_go_to_test(self):
+        # The pre-8.1.0 path must be untouched when there is nothing to park.
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention",
+                              findings=[finding(severity="critical", file="tests/test_foo.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "test_implementation")
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st.get("pending_review_findings", []), [])
+        p.write_test_implementor_result(status="implemented")
+        self.assertEqual(p.advance().json["next_state"], "test")
+
+    def test_pure_production_findings_go_straight_to_implementor(self):
+        p = self.started_tdd()
+        self._to_review(p)
+        p.write_review_result(verdict="needs-attention",
+                              findings=[finding(severity="high", file="src/a.py")])
+        r = p.advance()
+        self.assertEqual(r.json["next_state"], "implementation")
+        self.assertEqual([f["owner"] for f in r.json["findings"]], ["implementation"])
+        st = json.loads((p.run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st.get("pending_review_findings", []), [])
 
     def test_repair_pass_missing_test_implementor_result_dies(self):
         # 6.8.0: the repair branch now reads the (mandatory) result file too, so a
@@ -3052,6 +3272,12 @@ class TestRunStage(unittest.TestCase):
         return run_driver("run-stage", "--run", str(self.run_dir),
                           "--role", role, "--stage-input", str(si_path))
 
+    def _set_state(self, name):
+        p = self.run_dir / "state.json"
+        st = json.loads(p.read_text(encoding="utf-8"))
+        st["state"] = name
+        p.write_text(json.dumps(st), encoding="utf-8")
+
     def test_file_role_fallback(self):
         # 1st runner fails (exit 1), 2nd writes a file + the (now-mandatory)
         # status JSON and succeeds.
@@ -3391,6 +3617,42 @@ class TestRunStage(unittest.TestCase):
         text2 = pathlib.Path(r2.json["log_file"]).read_text(encoding="utf-8")
         self.assertIn("second-call", text2)
         self.assertNotIn("first-call", text2)
+
+    def test_red_test_artifacts_do_not_collide_with_test(self):
+        # red_test and test both run the `tester` role and land in the SAME
+        # iteration directory (get_iter_path sums the retry counters, and neither
+        # red_confirmed nor test_pass bumps one). Named after the role, the second
+        # stage silently destroyed the first's prompt + runner log — run-stage
+        # truncates the log fresh on every call — losing the only evidence of WHY
+        # the RED verification behaved as it did. The results never collided
+        # (red-test-result.json vs test-result.json); these three artifacts did.
+        out = self.run_dir / "tr.json"
+        work = self.run_dir / "w"
+
+        self._set_state("red_test")
+        self._cfg("tester", [{"type": "bash", "normalizer": "passthrough",
+                              "command": "echo red-phase-ran 1>&2; "
+                                         "echo '{\"status\":\"fail\",\"failure_type\":\"code\","
+                                         "\"stages\":[],\"summary\":\"red\"}' > {output_file}"}])
+        self._run("tester", self._si("tester", output_file=str(out)))
+
+        self._set_state("test")
+        self._cfg("tester", [{"type": "bash", "normalizer": "passthrough",
+                              "command": "echo green-phase-ran 1>&2; "
+                                         "echo '{\"status\":\"pass\",\"failure_type\":null,"
+                                         "\"stages\":[],\"summary\":\"green\"}' > {output_file}"}])
+        self._run("tester", self._si("tester", output_file=str(out)))
+
+        red_log = (work / "red_test-runner.log").read_text(encoding="utf-8")
+        green_log = (work / "tester-runner.log").read_text(encoding="utf-8")
+        self.assertIn("red-phase-ran", red_log)
+        self.assertNotIn("green-phase-ran", red_log)
+        self.assertIn("green-phase-ran", green_log)
+        self.assertNotIn("red-phase-ran", green_log)
+        # the assembled prompts are kept apart too, not just the log
+        for name in ("red_test-system.txt", "red_test-user.txt",
+                     "tester-system.txt", "tester-user.txt"):
+            self.assertTrue((work / name).exists(), name)
 
     def test_output_directive_final_answer_branch_for_output_file_reference(self):
         # A command whose template references {output_file} (a stdout redirect

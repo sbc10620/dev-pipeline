@@ -46,7 +46,7 @@ The advance that landed here echoed `directive: run_test_implementor`, `iter_dir
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
-  Then follow `states/<next_state>.md` (`red_test` in the red phase, `implementation` on a repair pass when the test author reported `blocked_on: "implementation"`, or `test` on any other repair pass).
+  Then follow `states/<next_state>.md` (`red_test` in the red phase, `implementation` on a repair pass when this review round also raised production findings **or** the test author reported `blocked_on: "implementation"`, or `test` on any other repair pass).
 
 **Checklist:**
 - [ ] `snapshot-baseline` called before run-stage; `ok: false` stopped the run, `already_snapshotted` treated as a correct no-op

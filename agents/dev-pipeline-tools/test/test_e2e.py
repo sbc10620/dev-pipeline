@@ -179,7 +179,8 @@ class E2ETestCase(unittest.TestCase):
         self.assertEqual(
             s["trace"],
             ["init", "test_implementation", "red_test", "implementation", "test", "review", "done"])
-        self.assertEqual(s["iterations"], {"test": 0, "review": 0, "test_implementation": 0})
+        self.assertEqual(s["iterations"],
+                         {"test": 0, "review": 0, "test_implementation": 0, "environment": 0})
         # boundary: author touched only tests/, implementor only src/
         roles = {b["role"]: b for b in s["boundary"]}
         self.assertTrue(roles["test_implementor"]["ok"])
@@ -195,6 +196,36 @@ class E2ETestCase(unittest.TestCase):
         self.assertIsNotNone(s["commit"])
         self.assertEqual(_committed_files(self.proj), ["src/impl.txt", "tests/gen.txt"])
         self.assertFalse(_tracked(self.proj, "plan.md"))
+
+    def test_tdd_full_run_in_subdirectory_layout(self):
+        """The same TDD run with project_root a STRICT SUBDIRECTORY of the repo.
+
+        8.0.0 made `prepare-review-diff` emit `--relative`, so the reviewer reads
+        paths in the same namespace as `test_paths` and the manifest. That
+        matters ONLY in this layout: with repo root == project root the two
+        namespaces coincide and the assertion cannot fail (which is why
+        `test_tdd_full_run` above, on the default fixture, never covered it).
+
+        The pairing is what makes it bite: the run must be TDD (so `test_paths`
+        exists and a test-file finding can be routed at all) AND in a
+        subdirectory (so a repo-root-relative path would read `sub/tests/…`).
+        The prior subdirectory e2e was `tdd=False` and asserted nothing about
+        the diff, so this exact combination was unexercised.
+        """
+        repo = self._use_subdirectory_layout()
+        s = self._run(tdd=True)
+        self.assertEqual(s["final_state"], "done", s)
+        self.assertEqual(
+            s["trace"],
+            ["init", "test_implementation", "red_test", "implementation", "test", "review", "done"])
+        # work_root-relative — `tests/gen.txt`, NOT `sub/tests/gen.txt`. This is
+        # the namespace cmd_advance matches against test_paths to decide which
+        # role fixes a finding; the repo-root spelling misroutes a test finding
+        # to the implementor, which cannot edit tests, and the run ends `failed`.
+        self.assertIn("tests/gen.txt", s["review_diff_paths"])
+        self.assertIn("src/impl.txt", s["review_diff_paths"])
+        # …while the commit itself is reported repository-root-relative.
+        self.assertEqual(_committed_files(repo), ["sub/src/impl.txt", "sub/tests/gen.txt"])
 
     def test_notdd_full_run(self):
         s = self._run(tdd=False)

@@ -21,6 +21,11 @@
           "type": "integer",
           "minimum": 1
         },
+        "max_environment_iteration": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many times an `environment` test/red_test failure re-runs the SAME stage before halting. A re-run budget, not a repair budget: no role is dispatched and the `test` counter is untouched. 0 restores the pre-8.1.0 halt-on-first behavior."
+        },
         "tdd_mode": {
           "type": "boolean"
         },

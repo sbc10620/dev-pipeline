@@ -9,6 +9,121 @@ The version is defined in one place — `__version__` in
 `agents/dev-pipeline-tools/driver.py`. Check an installed copy with
 `python3 .agents/skills/dev-pipeline/driver.py --version`.
 
+## [8.1.0] - 2026-08-05
+
+Four items identified while reviewing 8.0.0 but left unfixed there. Each was
+reproduced before being fixed, and each new test was confirmed to fail without
+its fix. 411 → 424 tests.
+
+### Fixed — one flaky test no longer discards an entire run
+
+`dp-tester.md` told the tester to classify "clearly flaky/non-deterministic
+behavior (race conditions, intermittent timeouts, port conflicts)" as
+`failure_type: environment`, and `environment` halted the run immediately, with
+no retry, in both `red_test` and `test`. A single intermittent failure therefore
+threw away a run that had already paid for test authoring, RED verification and
+implementation — reproduced end-to-end: `init → test_implementation → red_test →
+implementation → test → failed`, `iterations.test` still 0, nothing committed.
+The classification also sat badly with the tester's own Rule 5 ("pass/fail by
+exit code only, never subjective judgment"), since "this looks flaky" is exactly
+a subjective judgment.
+
+Two changes, either of which alone would have left a real gap:
+
+- **Flakiness is now `code`.** A race condition, order dependence or a
+  self-bound port lives in the project's own code or tests, so it belongs to a
+  role that can fix it. `environment` is now reserved for the machine being
+  unfit to run the stage at all (missing third-party dependency, toolchain,
+  network, permissions). In TDD, if the flakiness is in a test, the implementor
+  still has `blocked_on: "tests"` to hand it to the test author.
+- **`environment` gets its own re-run budget.** `driver.max_environment_iteration`
+  (default 1, `minimum: 0`) re-runs the *same* stage before halting. This is a
+  re-run budget, not a repair budget: no role is dispatched and `iterations.test`
+  is untouched, so a transient failure cannot eat the budget reserved for real
+  defects. `0` restores the pre-8.1.0 halt-on-first behavior, which is also what
+  a run created by an older driver falls back to.
+
+`iterations.environment` joins `get_iter_path`'s sum, so the re-run lands in a
+fresh iteration directory instead of overwriting the failed attempt's prompts and
+log — the same collision the artifact-prefix fix below addresses, reachable by a
+different route.
+
+### Fixed — mixed review findings no longer waste a review round
+
+When a review round raised findings against **both** test files and production
+code, `cmd_advance` picked a single target and handed it *every* blocking
+finding. The test author received production findings it is structurally
+forbidden from fixing, and `dp-test-implementor.md` had no rule covering that
+case at all. Worse, the implementor was never dispatched that round: the flow ran
+`review → test_implementation → test → review`, so the production findings were
+only acted on after a *second* review iteration (budget 3 by default) and a
+second tester run — and only if the next reviewer happened to word them again.
+Reproduced: 3 mixed findings, all delivered with no ownership marker, then
+`→ test`, one review iteration already spent.
+
+- **Per-finding `owner`.** Each blocking finding now carries
+  `owner: "implementation" | "test_implementation"`, computed once from the
+  existing `_normalize_finding_path` + `matches_test_paths` pair and reused for
+  the routing decision. Both role prompts gained a rule (and a checklist item):
+  act only on your own findings, leave the rest alone.
+- **Sequential routing.** Production findings raised alongside test findings are
+  parked in `state.pending_review_findings` and handed to the implementor on the
+  way out of `test_implementation`, so **one** review round dispatches both
+  roles: `review → test_implementation → implementation → test → review`. They
+  arrive in full — body and recommendation included — rather than as the
+  title-only summary `attempts.md` carries. No counter is bumped (the same idiom
+  as `red_confirmed → implementation`), and the list is cleared as it is
+  consumed; that clearing is what stops the implementor's `blocked_on: "tests"`
+  from re-triggering the handoff.
+
+Both are **TDD-only**. A legacy run has no test author to be walled off from,
+`llm.test_implementor.test_paths` is not even a required key there, and
+`test_implementation` is unreachable — so no `owner` is attached (it would imply
+a role split that does not exist) and nothing is parked (it could never be
+consumed). Routing in a non-TDD run is byte-for-byte unchanged.
+
+**Behavior note:** the implementor now runs against tests the tester has not yet
+re-verified. This is safe — the very next `test` stage validates both roles' work
+and any failure falls into the normal `test → implementation` retry — and it
+means the implementor can read the freshly repaired tests directly instead of
+waiting a full round to learn about them.
+
+### Fixed — the RED phase's runner log is no longer destroyed by GREEN
+
+`red_test` and `test` both run the `tester` role, and because `get_iter_path`
+sums the retry counters while neither transition bumps one, they share an
+iteration directory. Their results never collided (`red-test-result.json` vs
+`test-result.json`), but `tester-system.txt`, `tester-user.txt` and
+`tester-runner.log` did — and `run-stage` truncates the log fresh on every
+invocation, so the GREEN run silently erased the only record of *why* the RED
+verification behaved as it did. Artifacts are now named by an **artifact prefix**
+(`artifact_prefix()`), which is the role except where a state shares one:
+`red_test` writes `red_test-*`. Every other stage's filenames are unchanged, and
+the emitted `log_file` remains authoritative. `driver stats` scans by prefix and
+each row now carries both `role` and `stage`; the "`stages` undercounts" caveat
+in its note and in AGENTS.md is gone because the undercount is.
+
+### Added — e2e coverage for the combination 8.0.0 actually fixed
+
+`test_tdd_full_run` ran in the default fixture (repository root == project root),
+where `work_root`-relative and repository-root-relative paths coincide, and the
+only subdirectory e2e was `tdd=False` and asserted nothing about the review diff.
+So the pairing 8.0.0's `--relative` fix exists for — TDD **and** a project root
+in a strict subdirectory — was never exercised end-to-end.
+`test_tdd_full_run_in_subdirectory_layout` closes it, asserting the reviewer's
+diff carries `tests/gen.txt`, not `sub/tests/gen.txt`. Verified by reverting
+`--relative`: the new test fails while `test_tdd_full_run` still passes, which is
+precisely how the gap survived.
+
+### Changed — `state.schema.json` refreshed, and kept honest
+
+Nothing loads `state.schema.json`; it is documentation. That is why it had
+drifted — it was missing `worktree_path` and `provenance_enforced`, fields real
+runs had been writing for releases, while still being quoted as if authoritative.
+It now declares those plus `pending_review_findings` and the `environment`
+counters, and a new test asserts every field a real run writes is declared, so it
+cannot silently rot again. It remains documentation, not a runtime gate.
+
 ## [8.0.0] - 2026-08-04
 
 Two defects that the 389-test deterministic suite passed straight over, plus the

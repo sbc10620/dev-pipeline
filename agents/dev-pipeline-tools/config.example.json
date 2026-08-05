@@ -3,6 +3,7 @@
     "max_test_iteration": 5,
     "max_review_iteration": 3,
     "max_test_implementation_iteration": 3,
+    "max_environment_iteration": 1,
     "tdd_mode": true,
     "run_self_evolution": false,
     "review_block_severity": ["critical", "high"]

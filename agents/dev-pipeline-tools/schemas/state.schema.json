@@ -27,8 +27,21 @@
       "description": "The branch (or, if detached, commit SHA) project_dir was on when --worktree created the worktree; else null.",
       "oneOf": [{ "type": "string" }, { "type": "null" }]
     },
+    "worktree_path": {
+      "description": "The worktree CHECKOUT ROOT for a --worktree run, else null. work_root is a subdirectory of this when project_dir is a repository subdirectory; `git worktree remove` requires this value, not work_root.",
+      "oneOf": [{ "type": "string" }, { "type": "null" }]
+    },
+    "provenance_enforced": {
+      "description": "Frozen at init (7.7.0). When true, advance refuses a result file lacking a matching .provenance marker. Absent on a pre-7.7.0 run, which is read as false so it resumes unchanged.",
+      "type": "boolean"
+    },
     "tdd_mode":     { "type": "boolean" },
     "red_phase":    { "type": "boolean" },
+    "pending_review_findings": {
+      "description": "Blocking review findings owned by `implementation`, parked when a review round routed to the test author because it ALSO raised test-file findings (8.1.0). Handed to the implementor on the way out of test_implementation and cleared in the same transition — clearing is what keeps the handoff from repeating. TDD-only; absent or empty otherwise.",
+      "type": "array",
+      "items": { "type": "object" }
+    },
     "iterations": {
       "type": "object",
       "additionalProperties": false,
@@ -36,7 +49,8 @@
       "properties": {
         "test":                { "type": "integer", "minimum": 0 },
         "review":              { "type": "integer", "minimum": 0 },
-        "test_implementation": { "type": "integer", "minimum": 0 }
+        "test_implementation": { "type": "integer", "minimum": 0 },
+        "environment":         { "type": "integer", "minimum": 0 }
       }
     },
     "max": {
@@ -46,7 +60,8 @@
       "properties": {
         "test":                { "type": "integer", "minimum": 1 },
         "review":              { "type": "integer", "minimum": 1 },
-        "test_implementation": { "type": "integer", "minimum": 1 }
+        "test_implementation": { "type": "integer", "minimum": 1 },
+        "environment":         { "type": "integer", "minimum": 0 }
       }
     },
     "halt_reason": {

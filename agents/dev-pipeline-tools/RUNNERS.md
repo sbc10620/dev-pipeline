@@ -82,7 +82,9 @@ runner command itself should carry the complexity for.
 ## Log strategy — how you observe progress while it runs
 
 The driver streams a runner's combined stdout+stderr in real time to
-`<iter_dir>/<role>-runner.log` regardless of CLI (see SKILL §Role Execution).
+`<iter_dir>/<role>-runner.log` regardless of CLI (see SKILL §Role Execution) —
+`<red_test-runner.log>` for the RED verification, which shares both the `tester`
+role and its iteration directory with the GREEN `test` stage.
 What ends up readable in that log differs by CLI and by whether the command
 redirects stdout to `{output_file}`:
 

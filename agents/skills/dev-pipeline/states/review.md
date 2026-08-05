@@ -29,7 +29,7 @@ The advance that landed here echoed `directive: run_reviewer`, `iter_dir`, `cont
   - `ok: true` → a valid review result was written; continue to [Step 3] below and call driver advance — do not stop here, even if the review approves (Global Rule 11).
   - `ok: false` → every runner failed to produce a valid result; stop and report the `attempts`.
 
-- [Step 3] **Blocking findings are `driver advance`'s input, not a task for you.** A `needs-revision`/blocking `review-result.json` is not yours to act on directly — not by editing the code, not by editing a test file — no matter how clear the fix looks. Call driver advance. The driver applies the configured gate and, on failure, routes by where the blocking findings point (test files → `test_implementation`; production → `implementation`):
+- [Step 3] **Blocking findings are `driver advance`'s input, not a task for you.** A `needs-revision`/blocking `review-result.json` is not yours to act on directly — not by editing the code, not by editing a test file — no matter how clear the fix looks. Call driver advance. The driver applies the configured gate and, on failure, tags each blocking finding with the `owner` that can fix it and routes by where they point (any test-file finding → `test_implementation` first; production-only → `implementation`). When a round raises **both**, the driver parks the production findings and hands them to the implementor as soon as the test author finishes, so one review round dispatches both roles:
   ```bash
   python3 <driver_path> advance --run <run_dir>
   ```
